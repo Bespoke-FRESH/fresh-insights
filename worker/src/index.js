@@ -728,6 +728,35 @@ export function insertAccountId(bytes, accountId, inPlace = false) {
 const PINNED_CLERK_JWKS = {"keys": [{"use": "sig", "kty": "RSA", "kid": "ins_3JCPiVvHa4YzV0atkOb8B0ZTiIV", "alg": "RS256", "n": "1-D_hMkaE2Abao8bPc4-OgLUfgvoO1kmJoesOVo5jGGCB02AbZcwGeECOUAcyqC-IstZxjw5DNDypim0iiqCpVhkPYNzbmJCssljv1dByVTks5ZiJgi5d0Evb9Jrn_slLueu3RemjDyOypJBdXVVDwLNWZeRbIWkvvcyqsFyvDsG9ecsv3uxQT60lHpTMsgqd_ZTSE2-auD6GOOdA-YJ874wEftKf8hQCw-PQMBNB2Pe0ibE3nqCjaKb8-sHUenCYDvk-IbmWY2hg2lz-yjJ1grh9NZnp6vNMlPQchoGNvpGzRT-UxrhY3DTa4S_o_AAznUFPKtXXOT1RsuB-bsoOQ", "e": "AQAB"}]};
 const clerkJwksCache = createJwksCache(undefined, { pinnedJwks: PINNED_CLERK_JWKS });
 
+// One verification path, with the existing route response policies kept explicit.
+// Engine historically maps every verification failure to a bare 401; ask is optional
+// and uses bare errors; the other authenticated routes include a reason.
+async function requireClerk(req, env, cors, { optional = false, engine = false, decorate = response => response } = {}) {
+  const error = (message, status, reason) => {
+    const body = { error: message };
+    if (!optional && !engine) body.reason = reason;
+    const response = json(body, status, cors);
+    return { response: decorate(response) };
+  };
+  const unauthorized = () => error("unauthorized", 401, "could not verify sign-in; sign in again");
+  const bearer = /^Bearer\s+(.+)$/.exec(req.headers.get("Authorization") || "");
+  if (!bearer) return optional ? { verified: null, token: null } : unauthorized();
+  if (!engine && (!env.CLERK_ISSUER || !env.CLERK_JWKS_URL))
+    return error("sign-in verification not configured", 503,
+      "sign-in cannot be checked on this server right now; try again later");
+  const verified = await verifyClerkJWT(bearer[1], {
+    issuer: env.CLERK_ISSUER,
+    jwksUrl: env.CLERK_JWKS_URL,
+    jwksCache: clerkJwksCache,
+  });
+  if (!engine && !verified.ok && verified.reason === "jwks_unavailable")
+    return error("sign-in verification unavailable", 503,
+      "sign-in cannot be checked right now; try again later");
+  if (!verified.ok) return unauthorized();
+  return { verified, token: bearer[1] };
+}
+
+
 function corsHeaders(req, env) {
   const origin = req.headers.get("Origin") || "";
   const allowed = (env.ALLOWED_ORIGINS || "").split(",").map(s => s.trim());
@@ -1363,23 +1392,12 @@ async function handleRequest(req, env, ctx) {
         let askCeiling = ASK_PER_HOUR;
         let accountId = null;
         let userToken = null;
-        const askBearer = /^Bearer\s+(.+)$/.exec(req.headers.get("Authorization") || "");
-        if (askBearer) {
-          if (!env.CLERK_ISSUER || !env.CLERK_JWKS_URL)
-            return json({ error: "sign-in verification not configured" }, 503, cors);
-          const who = await verifyClerkJWT(askBearer[1], {
-            issuer: env.CLERK_ISSUER,
-            jwksUrl: env.CLERK_JWKS_URL,
-            jwksCache: clerkJwksCache,
-          });
-          // Clerk's JWKS being unreachable is our outage, not a bad token: a 503, so a signed-in
-          // user is not told their sign-in failed. Every other failure is the generic 401 —
-          // never leak which check failed.
-          if (!who.ok && who.reason === "jwks_unavailable")
-            return json({ error: "sign-in verification unavailable" }, 503, cors);
-          if (!who.ok) return json({ error: "unauthorized" }, 401, cors);
+        const auth = await requireClerk(req, env, cors, { optional: true });
+        if (auth.response) return auth.response;
+        if (auth.verified) {
+          const who = auth.verified;
           if (/^[A-Za-z0-9_.@+-]{1,200}$/.test(who.sub)) accountId = who.sub;
-          userToken = forwardableUserToken(askBearer[1], env);
+          userToken = forwardableUserToken(auth.token, env);
           const devSubs = String(env.ASK_DEV_SUBS || "").split(",").map(s => s.trim()).filter(Boolean);
           if (devSubs.includes(who.sub)) askCeiling = ASK_PER_HOUR_DEV;
         }
@@ -1463,16 +1481,9 @@ async function handleRequest(req, env, ctx) {
         if (!env.ENGINE_UPSTREAM || !env.ENGINE_TOKEN)
           return json({ error: "engine not configured" }, 503, cors);
 
-        const m = /^Bearer\s+(.+)$/.exec(req.headers.get("Authorization") || "");
-        if (!m) return json({ error: "unauthorized" }, 401, cors);
-
-        const verified = await verifyClerkJWT(m[1], {
-          issuer: env.CLERK_ISSUER,
-          jwksUrl: env.CLERK_JWKS_URL,
-          jwksCache: clerkJwksCache,
-        });
-        // Generic 401 either way — never leak which check failed.
-        if (!verified.ok) return json({ error: "unauthorized" }, 401, cors);
+        const auth = await requireClerk(req, env, cors, { engine: true });
+        if (auth.response) return auth.response;
+        const { verified } = auth;
 
         // Recipe, food and record rows share engine_log (see /api/recipe/*, /api/food/* and
         // /api/record/* below) but not this ceiling.
@@ -1584,26 +1595,9 @@ async function handleRequest(req, env, ctx) {
       // route only; extract and transcribe show the bare status.
       if (req.method === "POST" && Object.hasOwn(RECIPE_ROUTES, path)) {
         // Generic 401 either way — never leak which check failed.
-        const unauthorized = () => json({ error: "unauthorized",
-                                          reason: "could not verify sign-in; sign in again" }, 401, cors);
-        const m = /^Bearer\s+(.+)$/.exec(req.headers.get("Authorization") || "");
-        if (!m) return unauthorized();
-        // As on /api/ask: a bearer that cannot be checked because Clerk is unconfigured here, or
-        // because Clerk's JWKS is unreachable, is this server's outage, not a bad sign-in. A 503
-        // keeps the app from telling a signed-in person to sign in again. A missing or invalid
-        // token is still the 401 above and below.
-        if (!env.CLERK_ISSUER || !env.CLERK_JWKS_URL)
-          return json({ error: "sign-in verification not configured",
-                        reason: "sign-in cannot be checked on this server right now; try again later" }, 503, cors);
-        const verified = await verifyClerkJWT(m[1], {
-          issuer: env.CLERK_ISSUER,
-          jwksUrl: env.CLERK_JWKS_URL,
-          jwksCache: clerkJwksCache,
-        });
-        if (!verified.ok && verified.reason === "jwks_unavailable")
-          return json({ error: "sign-in verification unavailable",
-                        reason: "sign-in cannot be checked right now; try again later" }, 503, cors);
-        if (!verified.ok) return unauthorized();
+        const auth = await requireClerk(req, env, cors);
+        if (auth.response) return auth.response;
+        const { verified } = auth;
 
         // After the JWT check, so an anonymous caller cannot learn whether this deploy has the
         // recipe service configured.
@@ -1811,7 +1805,7 @@ async function handleRequest(req, env, ctx) {
         // with a Content-Length; nothing is sent until it has been checked.
         // Everything between the claim and the upstream's answer sits inside this try, so any
         // throw records a status on the claimed row instead of leaving it NULL behind a 500.
-        const writeToken = carriesToken ? forwardableUserToken(m[1], env) : null;
+        const writeToken = carriesToken ? forwardableUserToken(auth.token, env) : null;
         let upstream;
         try {
           upstream = await fetch(env.ASK_UPSTREAM.replace(/\/$/, "") + path, {
@@ -1896,22 +1890,9 @@ async function handleRequest(req, env, ctx) {
       // beside `error`, as the recipe routes' do.
       const food = req.method === "GET" ? FOOD_ROUTE.exec(path) : null;
       if (food) {
-        const unauthorized = () => json({ error: "unauthorized",
-                                          reason: "could not verify sign-in; sign in again" }, 401, cors);
-        const m = /^Bearer\s+(.+)$/.exec(req.headers.get("Authorization") || "");
-        if (!m) return unauthorized();
-        if (!env.CLERK_ISSUER || !env.CLERK_JWKS_URL)
-          return json({ error: "sign-in verification not configured",
-                        reason: "sign-in cannot be checked on this server right now; try again later" }, 503, cors);
-        const verified = await verifyClerkJWT(m[1], {
-          issuer: env.CLERK_ISSUER,
-          jwksUrl: env.CLERK_JWKS_URL,
-          jwksCache: clerkJwksCache,
-        });
-        if (!verified.ok && verified.reason === "jwks_unavailable")
-          return json({ error: "sign-in verification unavailable",
-                        reason: "sign-in cannot be checked right now; try again later" }, 503, cors);
-        if (!verified.ok) return unauthorized();
+        const auth = await requireClerk(req, env, cors);
+        if (auth.response) return auth.response;
+        const { verified } = auth;
 
         // After the JWT check, so an anonymous caller cannot learn whether this deploy has the
         // service configured.
@@ -1996,22 +1977,9 @@ async function handleRequest(req, env, ctx) {
       // anonymous caller gets the 401 whatever the path, and before the ceiling, so it costs no
       // row and nothing goes upstream.
       if (req.method === "GET" && path.startsWith(RECORD_PREFIX)) {
-        const unauthorized = () => json({ error: "unauthorized",
-                                          reason: "could not verify sign-in; sign in again" }, 401, cors);
-        const m = /^Bearer\s+(.+)$/.exec(req.headers.get("Authorization") || "");
-        if (!m) return unauthorized();
-        if (!env.CLERK_ISSUER || !env.CLERK_JWKS_URL)
-          return json({ error: "sign-in verification not configured",
-                        reason: "sign-in cannot be checked on this server right now; try again later" }, 503, cors);
-        const verified = await verifyClerkJWT(m[1], {
-          issuer: env.CLERK_ISSUER,
-          jwksUrl: env.CLERK_JWKS_URL,
-          jwksCache: clerkJwksCache,
-        });
-        if (!verified.ok && verified.reason === "jwks_unavailable")
-          return json({ error: "sign-in verification unavailable",
-                        reason: "sign-in cannot be checked right now; try again later" }, 503, cors);
-        if (!verified.ok) return unauthorized();
+        const auth = await requireClerk(req, env, cors);
+        if (auth.response) return auth.response;
+        const { verified } = auth;
 
         const record = RECORD_ROUTE.exec(path);
         if (!record)
@@ -2078,22 +2046,9 @@ async function handleRequest(req, env, ctx) {
       // check, the record ceiling, our service bearer, If-None-Match when sane, the food views' response headers); an id that is not
       // CATALOG_LEDGER_ROUTE's shape is this hop's 400.
       if (req.method === "GET" && path.startsWith(CATALOG_LEDGER_PREFIX) && path.endsWith("/ledger")) {
-        const unauthorized = () => json({ error: "unauthorized",
-                                          reason: "could not verify sign-in; sign in again" }, 401, cors);
-        const m = /^Bearer\s+(.+)$/.exec(req.headers.get("Authorization") || "");
-        if (!m) return unauthorized();
-        if (!env.CLERK_ISSUER || !env.CLERK_JWKS_URL)
-          return json({ error: "sign-in verification not configured",
-                        reason: "sign-in cannot be checked on this server right now; try again later" }, 503, cors);
-        const verified = await verifyClerkJWT(m[1], {
-          issuer: env.CLERK_ISSUER,
-          jwksUrl: env.CLERK_JWKS_URL,
-          jwksCache: clerkJwksCache,
-        });
-        if (!verified.ok && verified.reason === "jwks_unavailable")
-          return json({ error: "sign-in verification unavailable",
-                        reason: "sign-in cannot be checked right now; try again later" }, 503, cors);
-        if (!verified.ok) return unauthorized();
+        const auth = await requireClerk(req, env, cors);
+        if (auth.response) return auth.response;
+        const { verified } = auth;
 
         const cat = CATALOG_LEDGER_ROUTE.exec(path);
         if (!cat)
@@ -2168,22 +2123,9 @@ async function handleRequest(req, env, ctx) {
       // The upstream is read on every call (the tuple moves with a deploy, and this is the check that
       // says so), so a 304 still counts against the ceiling. The query string is dropped.
       if (req.method === "GET" && path === RATING_TUPLE_PATH) {
-        const unauthorized = () => json({ error: "unauthorized",
-                                          reason: "could not verify sign-in; sign in again" }, 401, cors);
-        const m = /^Bearer\s+(.+)$/.exec(req.headers.get("Authorization") || "");
-        if (!m) return unauthorized();
-        if (!env.CLERK_ISSUER || !env.CLERK_JWKS_URL)
-          return json({ error: "sign-in verification not configured",
-                        reason: "sign-in cannot be checked on this server right now; try again later" }, 503, cors);
-        const verified = await verifyClerkJWT(m[1], {
-          issuer: env.CLERK_ISSUER,
-          jwksUrl: env.CLERK_JWKS_URL,
-          jwksCache: clerkJwksCache,
-        });
-        if (!verified.ok && verified.reason === "jwks_unavailable")
-          return json({ error: "sign-in verification unavailable",
-                        reason: "sign-in cannot be checked right now; try again later" }, 503, cors);
-        if (!verified.ok) return unauthorized();
+        const auth = await requireClerk(req, env, cors);
+        if (auth.response) return auth.response;
+        const { verified } = auth;
 
         if (!env.ASK_UPSTREAM)
           return json({ error: "rating service not configured",
@@ -2269,22 +2211,9 @@ async function handleRequest(req, env, ctx) {
         // Every response this route builds says no-store, the 401 and the sign-in 503s included: a
         // poll once a second must not be answered from a cache with a stale error after sign-in recovers.
         const noStore = res => { res.headers.set("Cache-Control", "no-store"); return res; };
-        const unauthorized = () => noStore(json({ error: "unauthorized",
-                                                  reason: "could not verify sign-in; sign in again" }, 401, cors));
-        const m = /^Bearer\s+(.+)$/.exec(req.headers.get("Authorization") || "");
-        if (!m) return unauthorized();
-        if (!env.CLERK_ISSUER || !env.CLERK_JWKS_URL)
-          return noStore(json({ error: "sign-in verification not configured",
-                                reason: "sign-in cannot be checked on this server right now; try again later" }, 503, cors));
-        const verified = await verifyClerkJWT(m[1], {
-          issuer: env.CLERK_ISSUER,
-          jwksUrl: env.CLERK_JWKS_URL,
-          jwksCache: clerkJwksCache,
-        });
-        if (!verified.ok && verified.reason === "jwks_unavailable")
-          return noStore(json({ error: "sign-in verification unavailable",
-                                reason: "sign-in cannot be checked right now; try again later" }, 503, cors));
-        if (!verified.ok) return unauthorized();
+        const auth = await requireClerk(req, env, cors, { decorate: noStore });
+        if (auth.response) return auth.response;
+        const { verified } = auth;
 
         const progress = RATE_PROGRESS_ROUTE.exec(path);
         if (!progress) return noStore(json({ error: "unknown request_id" }, 404, cors));
@@ -2344,22 +2273,9 @@ async function handleRequest(req, env, ctx) {
       // always with `Cache-Control: private, no-store`: the answer is per viewer.
       if (req.method === "GET" && (path === COMMON_PATH || path.startsWith(COMMON_PATH + "/"))) {
         const noStore = res => { res.headers.set("Cache-Control", "private, no-store"); return res; };
-        const unauthorized = () => noStore(json({ error: "unauthorized",
-                                                  reason: "could not verify sign-in; sign in again" }, 401, cors));
-        const m = /^Bearer\s+(.+)$/.exec(req.headers.get("Authorization") || "");
-        if (!m) return unauthorized();
-        if (!env.CLERK_ISSUER || !env.CLERK_JWKS_URL)
-          return noStore(json({ error: "sign-in verification not configured",
-                                reason: "sign-in cannot be checked on this server right now; try again later" }, 503, cors));
-        const verified = await verifyClerkJWT(m[1], {
-          issuer: env.CLERK_ISSUER,
-          jwksUrl: env.CLERK_JWKS_URL,
-          jwksCache: clerkJwksCache,
-        });
-        if (!verified.ok && verified.reason === "jwks_unavailable")
-          return noStore(json({ error: "sign-in verification unavailable",
-                                reason: "sign-in cannot be checked right now; try again later" }, 503, cors));
-        if (!verified.ok) return unauthorized();
+        const auth = await requireClerk(req, env, cors, { decorate: noStore });
+        if (auth.response) return auth.response;
+        const { verified } = auth;
 
         // The shape of the request, after the caller is judged (as the upstream does): nothing is claimed or forwarded for one that cannot be answered.
         const entryId = path === COMMON_PATH ? null : path.slice(COMMON_PATH.length + 1);
@@ -2423,7 +2339,7 @@ async function handleRequest(req, env, ctx) {
         const upstreamHeaders = new Headers({ "Authorization": `Bearer ${env.ASK_TOKEN}` });
         const subject = forwardableSub(verified.sub);
         if (subject) upstreamHeaders.set("X-Account-Id", subject);
-        const userToken = forwardableUserToken(m[1], env);
+        const userToken = forwardableUserToken(auth.token, env);
         if (userToken) upstreamHeaders.set("X-User-Token", userToken);
         let upstream;
         try {
@@ -2463,22 +2379,9 @@ async function handleRequest(req, env, ctx) {
       // The row holds the label, the status and the hashes, never the code.
       if (req.method === "GET" && (path === SCAN_PATH || path.startsWith(SCAN_PATH + "/"))) {
         const noStore = res => { res.headers.set("Cache-Control", "private, no-store"); return res; };
-        const unauthorized = () => noStore(json({ error: "unauthorized",
-                                                  reason: "could not verify sign-in; sign in again" }, 401, cors));
-        const m = /^Bearer\s+(.+)$/.exec(req.headers.get("Authorization") || "");
-        if (!m) return unauthorized();
-        if (!env.CLERK_ISSUER || !env.CLERK_JWKS_URL)
-          return noStore(json({ error: "sign-in verification not configured",
-                                reason: "sign-in cannot be checked on this server right now; try again later" }, 503, cors));
-        const verified = await verifyClerkJWT(m[1], {
-          issuer: env.CLERK_ISSUER,
-          jwksUrl: env.CLERK_JWKS_URL,
-          jwksCache: clerkJwksCache,
-        });
-        if (!verified.ok && verified.reason === "jwks_unavailable")
-          return noStore(json({ error: "sign-in verification unavailable",
-                                reason: "sign-in cannot be checked right now; try again later" }, 503, cors));
-        if (!verified.ok) return unauthorized();
+        const auth = await requireClerk(req, env, cors, { decorate: noStore });
+        if (auth.response) return auth.response;
+        const { verified } = auth;
 
         const scanned = path === SCAN_PATH ? "" : path.slice(SCAN_PATH.length + 1);
         if (!SCAN_CODE.test(scanned))
