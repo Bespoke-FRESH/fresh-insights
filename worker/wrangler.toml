@@ -81,6 +81,10 @@ CLERK_JWKS_URL  = "https://crisp-scorpion-5272.clerk.accounts.dev/.well-known/jw
 # /api/ask keeps its own, set it to a value that names no real sub, e.g. `none`:
 #   npx wrangler secret put RECIPE_DEV_SUBS   # value: user_2abc...  (or a comma-separated list)
 
+# TEST_ACCOUNT_SUBS — the signed-in seed walk's test accounts (comma-separated Clerk subs). A request whose VERIFIED sub is listed writes no engine_log row
+# and no ceiling_count counter, so test traffic stops spending D1's free daily writes (2026-12-03). Not a secret, but the values stay out of this file; set it on the
+# deployed Worker only: `npx wrangler secret put TEST_ACCOUNT_SUBS` (or a dashboard variable). Unset, every caller is written as before. /api/ask is not covered.
+
 # Invite link preview (/invite/, src/invitePreview.js): the site page it rewrites. SUPABASE_URL and
 # SUPABASE_ANON_KEY are secrets (wrangler secret put), never vars; unset, every invite gets the general card.
 INVITE_ORIGIN = "https://insights.freshfoodrecs.com"
