@@ -753,6 +753,7 @@ async function requireClerk(req, env, cors, { optional = false, engine = false, 
     return error("sign-in verification unavailable", 503,
       "sign-in cannot be checked right now; try again later");
   if (!verified.ok) return unauthorized();
+  await markTestAccount(env, verified.sub);
   return { verified, token: bearer[1] };
 }
 
@@ -803,6 +804,26 @@ async function acctHash(sub) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("acct:" + sub + "|" + day));
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 24);
 }
+
+// ── Test accounts (TEST_ACCOUNT_SUBS).
+//
+// A comma-separated list of Clerk subs, set as a Worker var (not a secret: a sub is not a credential, but the values stay out of the repo). A request whose VERIFIED
+// sub is listed writes no engine_log row and no ceiling_count counter, so the signed-in seed walk's test accounts stop spending D1's free daily writes
+// (2026-12-03: one test account was ~95% of them). It is decided from the verified JWT in requireClerk, never from a header or a body, so a caller cannot
+// name itself in. The account's daily acct_hash is remembered for the rest of the isolate's life, because the claim and log helpers below receive that hash, not
+// the sub. A listed account is also not counted against its hourly ceilings: those exist to bound a lost phone or a script, and a test account is neither.
+// Unverified traffic, unlisted subs and an unset var are unchanged. The ask route keeps its own engine_log claim (its count is the ceiling), so it is not covered.
+// The hash is remembered with the exact var text it was listed under, so a changed or removed var (or one env passed to a test) stops matching at once.
+const testAcctHashes = new Map();
+function testAccountSubs(env) {
+  return String(env.TEST_ACCOUNT_SUBS || "").split(",").map(x => x.trim()).filter(Boolean);
+}
+async function markTestAccount(env, sub) {
+  if (typeof sub !== "string" || !testAccountSubs(env).includes(sub)) return;
+  if (testAcctHashes.size > 200) testAcctHashes.clear(); // one hash per listed sub per day: a safety valve, not a working size
+  testAcctHashes.set(await acctHash(sub), String(env.TEST_ACCOUNT_SUBS));
+}
+const isTestAcct = (env, acct) => acct != null && testAcctHashes.get(acct) === String(env.TEST_ACCOUNT_SUBS || "");
 
 // ── The hourly ceilings, counted in ceiling_count (2026-11-20).
 //
@@ -871,6 +892,7 @@ function maybePruneCeilings(env, ctx, bucket) {
 // alone pass acct null). Returns null when the request is admitted (and counted), or { scope, max, retryAfter } when a ceiling refused it; the account's ceiling is
 // named when both are full.
 async function claimCeiling(env, ctx, { group, acct = null, ip = null, acctMax = null, ipMax = null }) {
+  if (isTestAcct(env, acct)) return null; // a listed test account: admitted, nothing counted (see TEST_ACCOUNT_SUBS)
   const keys = [];
   if (acct != null) keys.push({ key: `a:${acct}:${group}`, max: acctMax, scope: "account" });
   if (ip != null && ipMax != null) keys.push({ key: `i:${ip}:${group}`, max: ipMax, scope: "address" });
@@ -906,6 +928,7 @@ async function claimCeiling(env, ctx, { group, acct = null, ip = null, acctMax =
 // Takes the same arguments as the claim. Floors at 0. Best effort: a failed release leaves the
 // count one high, and never replaces the answer the caller is about to send.
 async function releaseCeiling(env, { group, acct = null, ip = null, ipMax = null }) {
+  if (isTestAcct(env, acct)) return; // nothing was counted for a listed test account
   const keys = [];
   if (acct != null) keys.push(`a:${acct}:${group}`);
   if (ip != null && ipMax != null) keys.push(`i:${ip}:${group}`);
@@ -920,6 +943,7 @@ async function releaseCeiling(env, { group, acct = null, ip = null, ipMax = null
 // The audit row in engine_log, written after the call with its status (or claimed before it with
 // status NULL on the recipe routes). A D1 error propagates, as the old inline INSERTs' did.
 async function logEngineRow(env, path, ip, status, acct = null) {
+  if (isTestAcct(env, acct)) return null; // no row for a listed test account; null reads as "the audit row was not written", which the recipe routes already handle
   const r = await env.DB.prepare(
     "INSERT INTO engine_log (path, ip_hash, status, acct_hash) VALUES (?1, ?2, ?3, ?4)"
   ).bind(path, ip, status, acct).run();
@@ -1719,8 +1743,11 @@ async function handleRequest(req, env, ctx) {
         // before. The audit row in engine_log is written after the claim with
         // status NULL, as before.
         const group = ownLabel ? RECIPE_ROUTES[path] : "recipe";
-        const acct = byAccount ? await acctHash(verified.sub) : null;
-        const hit = byAccount
+        const callerAcct = await acctHash(verified.sub);
+        // A listed test account (TEST_ACCOUNT_SUBS) is not counted and leaves no row, on the address-keyed routes too, where acct is null.
+        const testCaller = isTestAcct(env, callerAcct);
+        const acct = byAccount ? callerAcct : null;
+        const hit = testCaller ? null : byAccount
           ? await claimCeiling(env, ctx, { group, acct, ip: hash, acctMax: recipeCeiling, ipMax: recipeCeiling * RECIPE_WRITE_IP_FACTOR })
           : await claimCeiling(env, ctx, { group, ip: hash, ipMax: recipeCeiling });
         if (hit && byAccount)
@@ -1732,7 +1759,7 @@ async function handleRequest(req, env, ctx) {
         if (hit)
           return json({ error: "too many requests — try again later",
                         reason: `${isArchive ? "archive" : isSwaps ? "swap suggestion" : isPhoto ? "photo refresh" : isStoredAny ? "healthier lookup" : "recipe"} limit reached (${recipeCeiling} per hour); try again later` }, 429, cors);
-        const claimRowId = await logEngineRow(env, RECIPE_ROUTES[path], hash, null, acct);
+        const claimRowId = testCaller ? null : await logEngineRow(env, RECIPE_ROUTES[path], hash, null, acct);
         // Best effort: the attempt is already counted, so a failed status write costs only the
         // status column — never the response the upstream already produced (and billed).
         const recordStatus = async status => {
@@ -1917,8 +1944,7 @@ async function handleRequest(req, env, ctx) {
         // the row (one request escapes the count), never the answer the upstream already produced.
         const logRow = async status => {
           try {
-            await env.DB.prepare("INSERT INTO engine_log (path, ip_hash, status, acct_hash) VALUES (?1, ?2, ?3, ?4)")
-              .bind(foodRouteLabel(food[3]), hash, status, acct).run();
+            await logEngineRow(env, foodRouteLabel(food[3]), hash, status, acct);
           } catch { /* the row is lost; the response is not */ }
         };
 
@@ -2001,8 +2027,7 @@ async function handleRequest(req, env, ctx) {
         if (hit) return tooMany(hit, "scoring record", cors);
         const logRow = async status => {
           try {
-            await env.DB.prepare("INSERT INTO engine_log (path, ip_hash, status, acct_hash) VALUES (?1, ?2, ?3, ?4)")
-              .bind(RECORD_LABEL, hash, status, acct).run();
+            await logEngineRow(env, RECORD_LABEL, hash, status, acct);
           } catch { /* the row is lost; the response is not */ }
         };
 
@@ -2067,8 +2092,7 @@ async function handleRequest(req, env, ctx) {
         if (hit) return tooMany(hit, "recipe ledger", cors);
         const logRow = async status => {
           try {
-            await env.DB.prepare("INSERT INTO engine_log (path, ip_hash, status, acct_hash) VALUES (?1, ?2, ?3, ?4)")
-              .bind(CATALOG_LEDGER_LABEL, hash, status, acct).run();
+            await logEngineRow(env, CATALOG_LEDGER_LABEL, hash, status, acct);
           } catch { /* the row is lost; the response is not */ }
         };
 
@@ -2140,8 +2164,7 @@ async function handleRequest(req, env, ctx) {
         if (hit) return tooMany(hit, "rating tuple", cors);
         const logRow = async status => {
           try {
-            await env.DB.prepare("INSERT INTO engine_log (path, ip_hash, status, acct_hash) VALUES (?1, ?2, ?3, ?4)")
-              .bind(RATING_TUPLE_LABEL, hash, status, acct).run();
+            await logEngineRow(env, RATING_TUPLE_LABEL, hash, status, acct);
           } catch { /* the row is lost; the response is not */ }
         };
         const unavailable = async () => {
@@ -2231,8 +2254,7 @@ async function handleRequest(req, env, ctx) {
         if (hit) return noStore(tooMany(hit, "rating progress", cors));
         const logRow = async status => {
           try {
-            await env.DB.prepare("INSERT INTO engine_log (path, ip_hash, status, acct_hash) VALUES (?1, ?2, ?3, ?4)")
-              .bind(RATE_PROGRESS_LABEL, hash, status, acct).run();
+            await logEngineRow(env, RATE_PROGRESS_LABEL, hash, status, acct);
           } catch { /* the row is lost; the response is not */ }
         };
 
@@ -2331,8 +2353,7 @@ async function handleRequest(req, env, ctx) {
         if (hit) return noStore(tooMany(hit, isItem ? "community recipe" : "community feed", cors));
         const logRow = async status => {
           try {
-            await env.DB.prepare("INSERT INTO engine_log (path, ip_hash, status, acct_hash) VALUES (?1, ?2, ?3, ?4)")
-              .bind(label, hash, status, acct).run();
+            await logEngineRow(env, label, hash, status, acct);
           } catch { /* the row is lost; the response is not */ }
         };
 
@@ -2404,8 +2425,7 @@ async function handleRequest(req, env, ctx) {
         if (hit) return noStore(tooMany(hit, "barcode lookup", cors));
         const logRow = async status => {
           try {
-            await env.DB.prepare("INSERT INTO engine_log (path, ip_hash, status, acct_hash) VALUES (?1, ?2, ?3, ?4)")
-              .bind(SCAN_LABEL, hash, status, acct).run();
+            await logEngineRow(env, SCAN_LABEL, hash, status, acct);
           } catch { /* the row is lost; the response is not */ }
         };
 
