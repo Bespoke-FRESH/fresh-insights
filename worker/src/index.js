@@ -732,7 +732,8 @@ const clerkJwksCache = createJwksCache(undefined, { pinnedJwks: PINNED_CLERK_JWK
 function jwksStoreOf(env) {
   if (!env || !env.DB) return null;
   let ready = null;
-  const table = () => (ready ??= env.DB.prepare('CREATE TABLE IF NOT EXISTS jwks_last_good (id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL, saved_at TEXT NOT NULL)').run());
+  // a failed create is not kept: the next load or save tries again once D1 is back (Codex on #114)
+  const table = () => (ready ??= env.DB.prepare('CREATE TABLE IF NOT EXISTS jwks_last_good (id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL, saved_at TEXT NOT NULL)').run().catch((e) => { ready = null; throw e; }));
   return {
     async load() { await table(); const row = await env.DB.prepare('SELECT body FROM jwks_last_good WHERE id = 1').first(); return row ? JSON.parse(row.body) : null; },
     async save(jwks) { await table(); await env.DB.prepare('INSERT INTO jwks_last_good (id, body, saved_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET body = excluded.body, saved_at = excluded.saved_at').bind(JSON.stringify(jwks), new Date().toISOString()).run(); },

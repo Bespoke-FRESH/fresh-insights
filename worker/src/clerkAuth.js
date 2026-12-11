@@ -28,6 +28,7 @@ export function createJwksCache(ttlMs = DEFAULT_TTL_MS, opts = {}) {
   let store = null; // { load(): Promise<jwks|null>, save(jwks): Promise<void> }
   let source = 'none'; // 'live' | 'last_good' | 'pinned' | 'none'
   let savedKids = '';
+  let lastAttemptAt = -Infinity; // when a refresh last started, live or not: bounds the unknown-kid refetch even on the fallback
   let keys = new Map();
   let fetchedAt = 0;
   let inflight = null; // de-dupe concurrent refreshes within one isolate
@@ -35,6 +36,7 @@ export function createJwksCache(ttlMs = DEFAULT_TTL_MS, opts = {}) {
 
   async function refresh(jwksUrl, fetchImpl) {
     if (inflight) return inflight;
+    lastAttemptAt = clock();
     inflight = (async () => {
       let data;
       try {
@@ -46,8 +48,8 @@ export function createJwksCache(ttlMs = DEFAULT_TTL_MS, opts = {}) {
         source = 'live';
         const kids = (Array.isArray(data.keys) ? data.keys : []).map((k) => k && k.kid).filter(Boolean).sort().join(',');
         if (store && kids && kids !== savedKids) {
-          savedKids = kids;
-          try { await store.save({ keys: data.keys }); } catch (e) { console.error('jwks_save_error', String(e && e.message || e)); }
+          // savedKids moves only after the write lands, so a failed save is retried on the next refresh (Codex on #114)
+          try { await store.save({ keys: data.keys }); savedKids = kids; } catch (e) { console.error('jwks_save_error', String(e && e.message || e)); }
         }
       } catch (err) {
         // Pinned fallback: the instance's public signing keys, set as CLERK_JWKS_JSON. Public keys only;
@@ -86,7 +88,7 @@ export function createJwksCache(ttlMs = DEFAULT_TTL_MS, opts = {}) {
       if (keys.size === 0 || stale) {
         await refresh(jwksUrl, fetchImpl);
       }
-      if (!keys.has(kid) && clock() - fetchedAt > unknownKidRefetchWindowMs) {
+      if (!keys.has(kid) && clock() - fetchedAt > unknownKidRefetchWindowMs && clock() - lastAttemptAt > unknownKidRefetchWindowMs) {
         // Unknown kid and our data isn't fresh-fresh: could be rotation. Refetch once, then
         // give up — never loop. If we *just* refreshed, skip straight to giving up instead —
         // the kid genuinely isn't ours, and refetching again this soon would only be free

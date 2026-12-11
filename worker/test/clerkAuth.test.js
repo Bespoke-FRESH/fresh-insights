@@ -256,3 +256,28 @@ describe("last good JWKS kept outside the isolate (fresh-insights#112, 2026-12-1
     expect(cache.state().source).toBe("pinned");
   });
 });
+
+describe("review fixes on #114", () => {
+  const key = (kid) => ({ kid, kty: "RSA", n: "AQAB", e: "AQAB" });
+  it("a failed save is retried on the next live refresh", async () => {
+    const { createJwksCache } = await import("../src/clerkAuth.js");
+    let now = 1_000_000; let fail = true; let body = null;
+    const store = { load: async () => body, save: async (j) => { if (fail) throw new Error("d1 down"); body = j; } };
+    const fetchImpl = async () => ({ ok: true, json: async () => ({ keys: [key("a"), key("b")] }) });
+    const cache = createJwksCache(60 * 1000, { clock: () => now });
+    cache.useStore(store);
+    await cache.refreshNow("u", fetchImpl); expect(body).toBe(null);
+    fail = false; now += 2 * 60 * 1000; await cache.refreshNow("u", fetchImpl);
+    expect(body && body.keys.map((k) => k.kid)).toEqual(["a", "b"]);
+  });
+  it("on the fallback, repeated unknown kids make at most one outbound fetch per window", async () => {
+    const { createJwksCache } = await import("../src/clerkAuth.js");
+    let now = 1_000_000; let calls = 0;
+    const failing = async () => { calls++; throw new Error("down"); };
+    const cache = createJwksCache(60 * 60 * 1000, { pinnedJwks: { keys: [key("p")] }, clock: () => now });
+    for (const kid of ["x1", "x2", "x3"]) await expect(cache.getKey(kid, "u", failing)).rejects.toThrow();
+    expect(calls).toBe(1);
+    now += 61 * 1000; await expect(cache.getKey("x4", "u", failing)).rejects.toThrow();
+    expect(calls).toBe(2);
+  });
+});
