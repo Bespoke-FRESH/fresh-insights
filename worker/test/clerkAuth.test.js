@@ -219,3 +219,40 @@ describe("pinned fallback retries the live JWKS soon (Codex on #105)", () => {
     now += 10 * 60 * 1000; await cache.getKey("k1", "u", fetchImpl); expect(calls).toBe(2);
   });
 });
+
+describe("last good JWKS kept outside the isolate (fresh-insights#112, 2026-12-11 outage)", () => {
+  const key = (kid) => ({ kid, kty: "RSA", n: "AQAB", e: "AQAB" });
+  const memStore = () => { let body = null; let saves = 0; return { load: async () => body, save: async (j) => { saves++; body = j; }, saves: () => saves }; };
+  it("a live fetch saves the keys once per change of key ids", async () => {
+    const { createJwksCache } = await import("../src/clerkAuth.js");
+    let now = 1_000_000; let keys = [key("old")];
+    const fetchImpl = async () => ({ ok: true, json: async () => ({ keys }) });
+    const store = memStore();
+    const cache = createJwksCache(60 * 1000, { pinnedJwks: { keys: [key("old")] }, clock: () => now });
+    cache.useStore(store);
+    await cache.refreshNow("u", fetchImpl); expect(store.saves()).toBe(1);
+    now += 2 * 60 * 1000; await cache.refreshNow("u", fetchImpl); expect(store.saves()).toBe(1);
+    keys = [key("old"), key("new")]; now += 2 * 60 * 1000; await cache.refreshNow("u", fetchImpl); expect(store.saves()).toBe(2);
+    expect(cache.state().source).toBe("live");
+  });
+  it("a new isolate whose live fetch fails verifies a key held only in the saved copy, not in the pin", async () => {
+    const { createJwksCache } = await import("../src/clerkAuth.js");
+    const store = memStore(); await store.save({ keys: [key("old"), key("new")] });
+    const failing = async () => { throw new Error("jwks_fetch_failed_403"); };
+    const cache = createJwksCache(undefined, { pinnedJwks: { keys: [key("old")] } });
+    cache.useStore(store);
+    const k = await cache.getKey("new", "u", failing);
+    expect(k && k.kid).toBe("new");
+    expect(cache.state()).toMatchObject({ source: "last_good", kids: ["new", "old"] });
+    await expect(cache.getKey("never-published", "u", failing)).rejects.toThrow();
+  });
+  it("with no saved copy the pin is still the fallback, and a failing store never breaks sign-in", async () => {
+    const { createJwksCache } = await import("../src/clerkAuth.js");
+    const failing = async () => { throw new Error("down"); };
+    const cache = createJwksCache(undefined, { pinnedJwks: { keys: [key("old")] } });
+    cache.useStore({ load: async () => { throw new Error("d1 down"); }, save: async () => {} });
+    const k = await cache.getKey("old", "u", failing);
+    expect(k && k.kid).toBe("old");
+    expect(cache.state().source).toBe("pinned");
+  });
+});

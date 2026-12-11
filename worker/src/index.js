@@ -728,6 +728,17 @@ export function insertAccountId(bytes, accountId, inPlace = false) {
 const PINNED_CLERK_JWKS = {"keys":[{"use":"sig","kty":"RSA","kid":"ins_3JCPiVvHa4YzV0atkOb8B0ZTiIV","alg":"RS256","n":"1-D_hMkaE2Abao8bPc4-OgLUfgvoO1kmJoesOVo5jGGCB02AbZcwGeECOUAcyqC-IstZxjw5DNDypim0iiqCpVhkPYNzbmJCssljv1dByVTks5ZiJgi5d0Evb9Jrn_slLueu3RemjDyOypJBdXVVDwLNWZeRbIWkvvcyqsFyvDsG9ecsv3uxQT60lHpTMsgqd_ZTSE2-auD6GOOdA-YJ874wEftKf8hQCw-PQMBNB2Pe0ibE3nqCjaKb8-sHUenCYDvk-IbmWY2hg2lz-yjJ1grh9NZnp6vNMlPQchoGNvpGzRT-UxrhY3DTa4S_o_AAznUFPKtXXOT1RsuB-bsoOQ","e":"AQAB"},{"use":"sig","kty":"RSA","kid":"ins_3JCPiVvHa4YzV0atkOb8B0ZTiIV:jwk_3NL6WhYrTuQA0I7fxef8WxlID05","alg":"RS256","n":"5hhmkwX4Oux9EyP3qCEGJJH-_ZRmcquf5N612V6rPLDY-V_3szKPUSMnZnKBo6avaA8ha5Hy4dj-QYgyFdcEQmpMQwa212CwBnbkxcPsI2r-YlO1eAZZRI6LAhtul9nevy0Pdvf-O-M2EUWDRAOWPctIdSj779L4kKL2pc56a7fwJLl2i0dNQGNcNHwvhfI9xLUVb3n0YV4lSk8UXmskXeFZByswZsKvzx5v_ZQiwvWBKkpOmd3mr1xSNpBJ1cS2ZBNhexej0AViqmOCZ0QdgIMFjhCgwhQtwcd5ZSj5HZKMGzQM5g6B8GoJ5dankxfpl5Yq2sGRVQe3PYE-C_uR-XletO6oNk8ex2b_DBSei5t4mMfXd27UJjlRWCU4tHU7edOzoNdUwWhggx27CID92Vf6W27W4LkwvFrG-zXZ4blZPq0ld56XOLYiocDJz4xR1w25gUpq-n-1GRQA88nxWM6T9a3ABwOevS5DJuC_EFgAmxeKY4UNz15gDBn6o89p","e":"AQAB"}]};
 const clerkJwksCache = createJwksCache(undefined, { pinnedJwks: PINNED_CLERK_JWKS });
 
+// fresh-insights#112: the last live JWKS, one row in D1, read only when the live fetch fails and written when its key ids change.
+function jwksStoreOf(env) {
+  if (!env || !env.DB) return null;
+  let ready = null;
+  const table = () => (ready ??= env.DB.prepare('CREATE TABLE IF NOT EXISTS jwks_last_good (id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL, saved_at TEXT NOT NULL)').run());
+  return {
+    async load() { await table(); const row = await env.DB.prepare('SELECT body FROM jwks_last_good WHERE id = 1').first(); return row ? JSON.parse(row.body) : null; },
+    async save(jwks) { await table(); await env.DB.prepare('INSERT INTO jwks_last_good (id, body, saved_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET body = excluded.body, saved_at = excluded.saved_at').bind(JSON.stringify(jwks), new Date().toISOString()).run(); },
+  };
+}
+
 // One verification path, with the existing route response policies kept explicit.
 // Engine historically maps every verification failure to a bare 401; ask is optional
 // and uses bare errors; the other authenticated routes include a reason.
@@ -744,6 +755,7 @@ async function requireClerk(req, env, cors, { optional = false, engine = false, 
   if (!engine && (!env.CLERK_ISSUER || !env.CLERK_JWKS_URL))
     return error("sign-in verification not configured", 503,
       "sign-in cannot be checked on this server right now; try again later");
+  clerkJwksCache.useStore(jwksStoreOf(env));
   const verified = await verifyClerkJWT(bearer[1], {
     issuer: env.CLERK_ISSUER,
     jwksUrl: env.CLERK_JWKS_URL,
@@ -2491,7 +2503,7 @@ async function handleRequest(req, env, ctx) {
         }
       }
 
-      if (path === "/health") return json({ ok: true }, 200, cors);
+      if (path === "/health") return json({ ok: true, jwks: clerkJwksCache.state() }, 200, cors);
       return json({ error: "not found" }, 404, cors);
     } catch (e) {
       // The catch-all used to answer without a trace, so a 500 could not be traced to a route (2026-11-18).
@@ -2524,5 +2536,14 @@ export default {
       for (const [k, v] of Object.entries(extra)) out.headers.set(k, v);
       return out;
     }
+  },
+  // fresh-insights#112: every 15 minutes, fetch Clerk's keys and keep the last good set in D1, so a new Clerk key is held within
+  // 15 minutes of Clerk publishing it, whatever the live fetch does at request time. A failure is logged with its reason.
+  async scheduled(_event, env, ctx) {
+    clerkJwksCache.useStore(jwksStoreOf(env));
+    ctx.waitUntil(clerkJwksCache.refreshNow(env.CLERK_JWKS_URL).then(
+      (st) => console.log('jwks_scheduled', st.source, st.kids.length),
+      (e) => console.error('jwks_scheduled_error', String(e && e.message || e)),
+    ));
   },
 };
