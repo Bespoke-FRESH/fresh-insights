@@ -723,9 +723,9 @@ export function insertAccountId(bytes, accountId, inPlace = false) {
 }
 
 // Module-level so the JWKS cache survives across requests within the same warm isolate.
-// The Clerk dev instance's public signing keys as fetched on 2026-11-26 (public; safe to commit). Used only when the
+// The Clerk dev instance's public signing keys as fetched on 2026-12-11 (fresh-insights#112: Clerk added jwk_3NL6WhYrTuQA0I7fxef8WxlID05) (public; safe to commit). Used only when the
 // live JWKS fetch fails, so sign-in keeps working through an outage; refresh this when Clerk rotates its key.
-const PINNED_CLERK_JWKS = {"keys": [{"use": "sig", "kty": "RSA", "kid": "ins_3JCPiVvHa4YzV0atkOb8B0ZTiIV", "alg": "RS256", "n": "1-D_hMkaE2Abao8bPc4-OgLUfgvoO1kmJoesOVo5jGGCB02AbZcwGeECOUAcyqC-IstZxjw5DNDypim0iiqCpVhkPYNzbmJCssljv1dByVTks5ZiJgi5d0Evb9Jrn_slLueu3RemjDyOypJBdXVVDwLNWZeRbIWkvvcyqsFyvDsG9ecsv3uxQT60lHpTMsgqd_ZTSE2-auD6GOOdA-YJ874wEftKf8hQCw-PQMBNB2Pe0ibE3nqCjaKb8-sHUenCYDvk-IbmWY2hg2lz-yjJ1grh9NZnp6vNMlPQchoGNvpGzRT-UxrhY3DTa4S_o_AAznUFPKtXXOT1RsuB-bsoOQ", "e": "AQAB"}]};
+const PINNED_CLERK_JWKS = {"keys":[{"use":"sig","kty":"RSA","kid":"ins_3JCPiVvHa4YzV0atkOb8B0ZTiIV","alg":"RS256","n":"1-D_hMkaE2Abao8bPc4-OgLUfgvoO1kmJoesOVo5jGGCB02AbZcwGeECOUAcyqC-IstZxjw5DNDypim0iiqCpVhkPYNzbmJCssljv1dByVTks5ZiJgi5d0Evb9Jrn_slLueu3RemjDyOypJBdXVVDwLNWZeRbIWkvvcyqsFyvDsG9ecsv3uxQT60lHpTMsgqd_ZTSE2-auD6GOOdA-YJ874wEftKf8hQCw-PQMBNB2Pe0ibE3nqCjaKb8-sHUenCYDvk-IbmWY2hg2lz-yjJ1grh9NZnp6vNMlPQchoGNvpGzRT-UxrhY3DTa4S_o_AAznUFPKtXXOT1RsuB-bsoOQ","e":"AQAB"},{"use":"sig","kty":"RSA","kid":"ins_3JCPiVvHa4YzV0atkOb8B0ZTiIV:jwk_3NL6WhYrTuQA0I7fxef8WxlID05","alg":"RS256","n":"5hhmkwX4Oux9EyP3qCEGJJH-_ZRmcquf5N612V6rPLDY-V_3szKPUSMnZnKBo6avaA8ha5Hy4dj-QYgyFdcEQmpMQwa212CwBnbkxcPsI2r-YlO1eAZZRI6LAhtul9nevy0Pdvf-O-M2EUWDRAOWPctIdSj779L4kKL2pc56a7fwJLl2i0dNQGNcNHwvhfI9xLUVb3n0YV4lSk8UXmskXeFZByswZsKvzx5v_ZQiwvWBKkpOmd3mr1xSNpBJ1cS2ZBNhexej0AViqmOCZ0QdgIMFjhCgwhQtwcd5ZSj5HZKMGzQM5g6B8GoJ5dankxfpl5Yq2sGRVQe3PYE-C_uR-XletO6oNk8ex2b_DBSei5t4mMfXd27UJjlRWCU4tHU7edOzoNdUwWhggx27CID92Vf6W27W4LkwvFrG-zXZ4blZPq0ld56XOLYiocDJz4xR1w25gUpq-n-1GRQA88nxWM6T9a3ABwOevS5DJuC_EFgAmxeKY4UNz15gDBn6o89p","e":"AQAB"}]};
 const clerkJwksCache = createJwksCache(undefined, { pinnedJwks: PINNED_CLERK_JWKS });
 
 // One verification path, with the existing route response policies kept explicit.
