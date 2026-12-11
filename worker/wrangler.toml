@@ -93,3 +93,10 @@ INVITE_ORIGIN = "https://insights.freshfoodrecs.com"
 # X-Worker-Deployed). Requires no deploy-time plumbing: Cloudflare populates it.
 [version_metadata]
 binding = "CF_VERSION_METADATA"
+
+# fresh-insights#112: keep the Worker's logs (a failed Clerk key fetch logs its reason), and refresh Clerk's keys every 15 minutes.
+[observability]
+enabled = true
+
+[triggers]
+crons = ["*/15 * * * *"]

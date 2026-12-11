@@ -23,6 +23,12 @@ export function createJwksCache(ttlMs = DEFAULT_TTL_MS, opts = {}) {
     pinnedJwks = null, // parsed CLERK_JWKS_JSON, the fallback when the live fetch fails
     fallbackRetryMs = 5 * 60 * 1000, // on the pinned fallback, try the live JWKS again after this, not after the full TTL
   } = opts;
+  // fresh-insights#112: the last JWKS fetched live, kept outside the isolate (D1), so a failed live fetch falls back to keys at most one
+  // scheduled refresh old (15 min) instead of only the hand-pinned set, which misses any key Clerk adds after the pin was written.
+  let store = null; // { load(): Promise<jwks|null>, save(jwks): Promise<void> }
+  let source = 'none'; // 'live' | 'last_good' | 'pinned' | 'none'
+  let savedKids = '';
+  let lastAttemptAt = -Infinity; // when a refresh last started, live or not: bounds the unknown-kid refetch even on the fallback
   let keys = new Map();
   let fetchedAt = 0;
   let inflight = null; // de-dupe concurrent refreshes within one isolate
@@ -30,6 +36,7 @@ export function createJwksCache(ttlMs = DEFAULT_TTL_MS, opts = {}) {
 
   async function refresh(jwksUrl, fetchImpl) {
     if (inflight) return inflight;
+    lastAttemptAt = clock();
     inflight = (async () => {
       let data;
       try {
@@ -38,16 +45,28 @@ export function createJwksCache(ttlMs = DEFAULT_TTL_MS, opts = {}) {
         const res = await fetchImpl(jwksUrl, { headers: { accept: "application/json", "user-agent": "fresh-insights-worker/1 (+jwks)" } });
         if (!res.ok) throw new Error(`jwks_fetch_failed_${res.status}`);
         data = await res.json();
+        source = 'live';
+        const kids = (Array.isArray(data.keys) ? data.keys : []).map((k) => k && k.kid).filter(Boolean).sort().join(',');
+        if (store && kids && kids !== savedKids) {
+          // savedKids moves only after the write lands, so a failed save is retried on the next refresh (Codex on #114)
+          try { await store.save({ keys: data.keys }); savedKids = kids; } catch (e) { console.error('jwks_save_error', String(e && e.message || e)); }
+        }
       } catch (err) {
         // Pinned fallback: the instance's public signing keys, set as CLERK_JWKS_JSON. Public keys only;
         // used when the live fetch fails, so sign-in keeps working through a JWKS outage. A rotated key
         // that is not pinned still fails (unknown kid), which is the safe direction.
         console.error("jwks_fetch_error", String(err && err.message || err));
-        if (!pinnedJwks) throw err;
-        data = pinnedJwks;
+        let lastGood = null;
+        if (store) {
+          try { lastGood = await store.load(); } catch (e) { console.error('jwks_load_error', String(e && e.message || e)); }
+        }
+        const merged = [...(lastGood && Array.isArray(lastGood.keys) ? lastGood.keys : []), ...(pinnedJwks && Array.isArray(pinnedJwks.keys) ? pinnedJwks.keys : [])];
+        if (!merged.length) throw err;
+        data = { keys: merged };
+        source = lastGood && Array.isArray(lastGood.keys) && lastGood.keys.length ? 'last_good' : 'pinned';
         onFallback = true;
       }
-      if (data !== pinnedJwks) onFallback = false;
+      if (source === 'live') onFallback = false;
       const next = new Map();
       for (const jwk of Array.isArray(data.keys) ? data.keys : []) {
         if (jwk && jwk.kid) next.set(jwk.kid, jwk);
@@ -69,7 +88,7 @@ export function createJwksCache(ttlMs = DEFAULT_TTL_MS, opts = {}) {
       if (keys.size === 0 || stale) {
         await refresh(jwksUrl, fetchImpl);
       }
-      if (!keys.has(kid) && clock() - fetchedAt > unknownKidRefetchWindowMs) {
+      if (!keys.has(kid) && clock() - fetchedAt > unknownKidRefetchWindowMs && clock() - lastAttemptAt > unknownKidRefetchWindowMs) {
         // Unknown kid and our data isn't fresh-fresh: could be rotation. Refetch once, then
         // give up — never loop. If we *just* refreshed, skip straight to giving up instead —
         // the kid genuinely isn't ours, and refetching again this soon would only be free
@@ -82,6 +101,12 @@ export function createJwksCache(ttlMs = DEFAULT_TTL_MS, opts = {}) {
       if (!found && onFallback) throw new Error("jwks_unavailable_pinned_miss");
       return found;
     },
+    /** Where the keys in hand came from and their ids (public), for /health. */
+    state: () => ({ source, kids: [...keys.keys()].sort(), fetched_at: fetchedAt ? new Date(fetchedAt).toISOString() : null }),
+    /** The out-of-isolate copy of the last live JWKS (set once per isolate from the Worker's env). */
+    useStore(s) { if (!store && s) store = s; },
+    /** Fetch the live JWKS now (the scheduled refresh); saves it when its key ids changed. */
+    async refreshNow(jwksUrl, fetchImpl = fetch) { await refresh(jwksUrl, fetchImpl); return { source, kids: [...keys.keys()].sort() }; },
     // test/debug only
     _size: () => keys.size,
   };
