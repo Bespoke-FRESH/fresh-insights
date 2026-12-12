@@ -188,18 +188,18 @@ describe("D1 errors are not caught (behaviour unchanged from the engine_log coun
 describe("prune", () => {
   const ctxFor = () => { const waits = []; return { waits, ctx: { waitUntil: p => waits.push(p) } }; };
 
-  it("on 1 check in 50, deletes the buckets before the previous hour after the response", async () => {
+  it("on 1 check in 50, deletes the buckets more than 24 hours old after the response", async () => {
     const env = baseEnv();
     const b = ceilingBucket();
     const ins = env.DB.sqlite.prepare("INSERT INTO ceiling_count (bucket, key, n, first_at) VALUES (?, 'i:old:engine', 1, 0)");
-    for (const bucket of [b - 3, b - 2, b - 1]) ins.run(bucket);
+    for (const bucket of [b - 27, b - 26, b - 25, b - 24, b - 1]) ins.run(bucket);
     vi.spyOn(Math, "random").mockReturnValue(0);
     const { waits, ctx } = ctxFor();
     expect((await worker.fetch(await engineReq(), env, ctx)).status).toBe(200);
     expect(waits).toHaveLength(1);
     await Promise.all(waits);
     const buckets = env.DB.sqlite.prepare("SELECT DISTINCT bucket FROM ceiling_count ORDER BY bucket").all().map(r => r.bucket);
-    expect(buckets).toEqual([b - 1, b]);
+    expect(buckets).toEqual([b - 25, b - 24, b - 1, b]);
   });
 
   it("does nothing on the other 49, and nothing without a ctx", async () => {
