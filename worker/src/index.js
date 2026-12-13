@@ -148,6 +148,17 @@ export const RECIPE_PHOTO_UPLOAD_PER_HOUR = 60;
 export const RECIPE_PHOTO_UPLOAD_PER_HOUR_DEV = 200;
 export const RECIPE_PHOTO_UPLOAD_BODY_BYTES = 8_000_000;
 export const RECIPE_PHOTO_UPLOAD_UPSTREAM_TIMEOUT_MS = 40000;
+// /api/photos/sort (fresh-assistant-api docs/api/photo_sort_contract.md, lib/photo_sort.js): one vision call over at most 30 small JPEG thumbnails, answering which are receipts, meals or
+// branded products. Handled as upload is (signed in only; X-Account-Id, X-User-Token and ASK_TOKEN upstream; the insertion path for the body). Its ceiling is per DAY, not per hour:
+// 10 scans per verified account per UTC day, the API's PHOTO_SORT_PER_ACCOUNT_DAY (lib/photo_sort.js:15), with the address backstop at 5x. Body cap: the API's PHOTO_SORT_BODY_MAX
+// (lib/photo_sort.js:13) = 30 * ceil(200000 / 3) * 4 + 8192 = 8,008,232 bytes (30 thumbnails of 200 KB decoded as base64, plus 8 KB of JSON).
+export const PHOTO_SORT_PER_ACCOUNT_DAY = 10;
+export const PHOTO_SORT_API_BODY_MAX = 30 * Math.ceil(200_000 / 3) * 4 + 8192;
+// The Worker accepts 512 bytes less than the API's cap: insertAccountId adds the verified account to the body before it is forwarded
+// (a Clerk id plus its JSON key is under 100 bytes), so a body at the Worker's cap still reaches the API under its own cap (Codex on #116).
+export const PHOTO_SORT_ACCOUNT_ROOM = 512;
+export const PHOTO_SORT_BODY_BYTES = PHOTO_SORT_API_BODY_MAX - PHOTO_SORT_ACCOUNT_ROOM;
+export const PHOTO_SORT_UPSTREAM_TIMEOUT_MS = 45000; // the API's own model timeout is 40 s (PHOTO_SORT_TIMEOUT_MS)
 // /api/recipe/photo/purge-account (fresh-assistant-api /recipe/photo/purge-account): deletes every photo a person's account has stored, one R2 object at a time. Handled as upload
 // is (signed in only; the signature check is required because the route deletes data and the API does not verify the token; X-Account-Id, X-User-Token and ASK_TOKEN upstream),
 // counted per verified account over its own label and left out of the import count. Deletion is rare (the app retries a 503 up to 4 times), so the ceiling is small:
@@ -269,6 +280,7 @@ const RECIPE_ROUTES = {
   "/api/recipe/write": "/recipe/write",
   "/api/recipe/photo/upload": "/recipe/photo/upload",
   "/api/recipe/photo/purge-account": "/recipe/photo/purge-account",
+  "/api/photos/sort": "/photos/sort",
   "/api/plan/ideas": "/plan/ideas",
   "/api/plan/idea-image": "/plan/idea-image",
   "/api/recipe/steps": "/recipe/steps",
@@ -862,7 +874,8 @@ const isTestAcct = (env, acct) => acct != null && testAcctHashes.get(acct) === S
 // authenticated, and the upstreams keep their own limits) and logs one line at most once a minute
 // per isolate; the alternative, refusing every request while D1 is out, breaks the app for everyone.
 const CEILING_BUCKET_SECONDS = 3600;
-const CEILING_PRUNE_ONE_IN = 50; // 1 in 50 checks deletes buckets before the previous hour
+const CEILING_DAY_SECONDS = 86400; // a per-day ceiling (photo sort): its bucket is the hour bucket of UTC midnight, so the prune below keeps it for the day
+const CEILING_PRUNE_ONE_IN = 50; // 1 in 50 checks deletes buckets more than 24 hours old (a day bucket must outlive its hour)
 export const CEILING_CLAIM_SQL_1 =
   "INSERT INTO ceiling_count (bucket, key, n, first_at) SELECT ?1, ?2, 1, ?3 " +
   "WHERE COALESCE((SELECT n FROM ceiling_count WHERE bucket = ?1 AND key = ?2), 0) < ?4 " +
@@ -886,7 +899,7 @@ export function secondsToNextBucket(nowMs = Date.now()) {
   return Math.max(1, CEILING_BUCKET_SECONDS - (s % CEILING_BUCKET_SECONDS));
 }
 
-// Delete the buckets before the previous hour, on 1 check in 50, after the response (waitUntil).
+// Delete the buckets more than 24 hours old, on 1 check in 50, after the response (waitUntil).
 // The primary key leads with `bucket`, so the delete reads only the rows it removes. No ctx (a
 // test calling fetch with two arguments) means no prune.
 function maybePruneCeilings(env, ctx, bucket) {
@@ -894,7 +907,7 @@ function maybePruneCeilings(env, ctx, bucket) {
   if (Math.random() * CEILING_PRUNE_ONE_IN >= 1) return;
   ctx.waitUntil((async () => {
     try {
-      await env.DB.prepare("DELETE FROM ceiling_count WHERE bucket < ?1").bind(bucket - 1).run();
+      await env.DB.prepare("DELETE FROM ceiling_count WHERE bucket < ?1").bind(bucket - 25).run(); // keeps the last 24 hours of buckets, which holds a day bucket until its day is over
     } catch { /* the next prune takes them */ }
   })());
 }
@@ -903,14 +916,15 @@ function maybePruneCeilings(env, ctx, bucket) {
 // either may be null for a ceiling that has no such scope (the recipe routes keyed on the address
 // alone pass acct null). Returns null when the request is admitted (and counted), or { scope, max, retryAfter } when a ceiling refused it; the account's ceiling is
 // named when both are full.
-async function claimCeiling(env, ctx, { group, acct = null, ip = null, acctMax = null, ipMax = null }) {
+async function claimCeiling(env, ctx, { group, acct = null, ip = null, acctMax = null, ipMax = null, windowSeconds = CEILING_BUCKET_SECONDS }) {
   if (isTestAcct(env, acct)) return null; // a listed test account: admitted, nothing counted (see TEST_ACCOUNT_SUBS)
   const keys = [];
   if (acct != null) keys.push({ key: `a:${acct}:${group}`, max: acctMax, scope: "account" });
   if (ip != null && ipMax != null) keys.push({ key: `i:${ip}:${group}`, max: ipMax, scope: "address" });
   if (!keys.length) return null;
   const now = Date.now();
-  const bucket = ceilingBucket(now);
+  const hourBucket = ceilingBucket(now);
+  const bucket = windowSeconds === CEILING_DAY_SECONDS ? Math.floor(now / 1000 / CEILING_DAY_SECONDS) * 24 : hourBucket;
   const firstAt = Math.floor(now / 1000);
   // A D1 error here is not caught: it propagates, as the old count's did (the route answers 500).
   const stmt = keys.length === 1
@@ -918,7 +932,7 @@ async function claimCeiling(env, ctx, { group, acct = null, ip = null, acctMax =
     : env.DB.prepare(CEILING_CLAIM_SQL_2).bind(bucket, keys[0].key, firstAt, keys[0].max, keys[1].key, keys[1].max);
   const res = await stmt.run();
   const changes = Number(res?.meta?.changes ?? 0);
-  maybePruneCeilings(env, ctx, bucket);
+  maybePruneCeilings(env, ctx, hourBucket);
   if (changes > 0) return null;
   // Refused. Which ceiling: read the same rows by key (one or two rows read). A failure here keeps
   // the refusal and names the first scope (the account's when there is one).
@@ -932,7 +946,7 @@ async function claimCeiling(env, ctx, { group, acct = null, ip = null, acctMax =
       hit = keys.find(k => n(k.key) >= k.max) || keys[0];
     } catch { /* keep the first scope */ }
   }
-  return { scope: hit.scope, max: hit.max, retryAfter: secondsToNextBucket(now) };
+  return { scope: hit.scope, max: hit.max, retryAfter: windowSeconds === CEILING_DAY_SECONDS ? CEILING_DAY_SECONDS - (Math.floor(now / 1000) % CEILING_DAY_SECONDS) : secondsToNextBucket(now) };
 }
 
 // Give back one claim made by claimCeiling, for a path where the old count consumed nothing (it
@@ -1661,6 +1675,7 @@ async function handleRequest(req, env, ctx) {
         const isSteps = path === "/api/recipe/steps";
         const isUpload = path === "/api/recipe/photo/upload";
         const isPurge = path === "/api/recipe/photo/purge-account";
+        const isSort = path === "/api/photos/sort";
         const isAllergy = path === "/api/recipe/allergy-check";
         const isLedger = path === "/api/recipe/ledger-view";
         // /api/recipe/dish/summary (dish contract 1.4, fresh_app#1447): the batch read of up to 50 recipes' version counts and Meta-Rating ranges, stored rows
@@ -1670,10 +1685,10 @@ async function handleRequest(req, env, ctx) {
         const isStoredBatch = path === "/api/recipe/suggest-swaps/stored/batch";
         const isStoredAny = isStored || isStoredBatch;
         // counted per verified ACCOUNT, each over its own label (see the constants above)
-        const byAccount = isWrite || isIdeas || isIdeaImage || isAllergy || isSteps || isUpload || isPurge || isLedger || isDish;
+        const byAccount = isWrite || isIdeas || isIdeaImage || isAllergy || isSteps || isUpload || isPurge || isSort || isLedger || isDish;
         // the routes that read the person's own saved rows with their token (D-2026-10-29-1): write, the ideas list and the allergy check
-        const carriesToken = isWrite || isIdeas || isAllergy || isUpload || isPurge || isDish;
-        const hasMedia = isTranscribe || isVideo || isArchive || isWrite || isUpload;
+        const carriesToken = isWrite || isIdeas || isAllergy || isUpload || isPurge || isSort || isDish;
+        const hasMedia = isTranscribe || isVideo || isArchive || isWrite || isUpload || isSort;
         // Bodies too big for withAccountId's per-byte pass on Workers Free (media, a recipe writer's
         // photo, and an extract carrying a fetched page) take the insertion path.
         // A ledger-view body (up to 600 KB) is too big for withAccountId's per-byte pass (~9 ms of Workers Free's 10 ms), so it takes the insertion path too.
@@ -1683,6 +1698,7 @@ async function handleRequest(req, env, ctx) {
                       : isWrite ? RECIPE_WRITE_BODY_BYTES
                       : isUpload ? RECIPE_PHOTO_UPLOAD_BODY_BYTES
                       : isPurge ? RECIPE_PHOTO_PURGE_BODY_BYTES
+                      : isSort ? PHOTO_SORT_BODY_BYTES
                       : isLedger ? LEDGER_VIEW_BODY_BYTES
                       : isStoredBatch ? SWAPS_STORED_BATCH_BODY_BYTES
                       : isStored ? SWAPS_STORED_BODY_BYTES
@@ -1691,6 +1707,7 @@ async function handleRequest(req, env, ctx) {
                                       reason: isVideo || isArchive ? "video too large; send a shorter or smaller clip"
                                             : isTranscribe ? "photos too large; send fewer or smaller photos"
                                             : isWrite || isUpload ? "photo too large; send a smaller photo"
+                                            : isSort ? "too many photos; send fewer"
                                             : isExtract ? "page too large to import; paste the recipe text instead"
                             : isLedger ? "recipe too large to read; try again with fewer lines"
                             : isStoredAny ? "too many recipes to check at once"
@@ -1730,6 +1747,7 @@ async function handleRequest(req, env, ctx) {
                             : isWrite ? (isDev ? RECIPE_WRITE_PER_HOUR_DEV : RECIPE_WRITE_PER_HOUR)
                             : isUpload ? (isDev ? RECIPE_PHOTO_UPLOAD_PER_HOUR_DEV : RECIPE_PHOTO_UPLOAD_PER_HOUR)
                             : isPurge ? (isDev ? RECIPE_PHOTO_PURGE_PER_HOUR_DEV : RECIPE_PHOTO_PURGE_PER_HOUR)
+                            : isSort ? PHOTO_SORT_PER_ACCOUNT_DAY
                             : isIdeas ? (isDev ? PLAN_IDEAS_PER_HOUR_DEV : PLAN_IDEAS_PER_HOUR)
                             : isIdeaImage ? (isDev ? IDEA_IMAGE_PER_HOUR_DEV : IDEA_IMAGE_PER_HOUR)
                             : isSteps ? (isDev ? RECIPE_STEPS_PER_HOUR_DEV : RECIPE_STEPS_PER_HOUR)
@@ -1746,7 +1764,7 @@ async function handleRequest(req, env, ctx) {
         // on one household wifi or a carrier NAT share an address. The other recipe routes keep the
         // per-address key Josh ruled on (2026-09-30), so that is not moved here. acct_hash rotates
         // daily, as on the engine and food ceilings, so the account's count restarts at UTC midnight.
-        const limitNoun = isWrite ? "recipe writing" : isUpload ? "photo upload" : isPurge ? "photo purge" : isIdeas ? "idea list" : isLedger ? "recipe ledger" : isDish ? "recipe details" : isIdeaImage ? "idea picture" : isSteps ? "recipe steps" : "allergy check";
+        const limitNoun = isWrite ? "recipe writing" : isUpload ? "photo upload" : isPurge ? "photo purge" : isSort ? "photo scan" : isIdeas ? "idea list" : isLedger ? "recipe ledger" : isDish ? "recipe details" : isIdeaImage ? "idea picture" : isSteps ? "recipe steps" : "allergy check";
         // The claim is one statement over ceiling_count (claimCeiling): it reads the caller's counter
         // rows by key and adds one only when every key is under its figure, so requests in flight
         // together cannot all pass one count. archive-video, suggest-swaps, photo, the stored reads
@@ -1760,14 +1778,16 @@ async function handleRequest(req, env, ctx) {
         const testCaller = isTestAcct(env, callerAcct);
         const acct = byAccount ? callerAcct : null;
         const hit = testCaller ? null : byAccount
-          ? await claimCeiling(env, ctx, { group, acct, ip: hash, acctMax: recipeCeiling, ipMax: recipeCeiling * RECIPE_WRITE_IP_FACTOR })
+          ? await claimCeiling(env, ctx, { group, acct, ip: hash, acctMax: recipeCeiling, ipMax: recipeCeiling * RECIPE_WRITE_IP_FACTOR, ...(isSort ? { windowSeconds: CEILING_DAY_SECONDS } : {}) })
           : await claimCeiling(env, ctx, { group, ip: hash, ipMax: recipeCeiling });
-        if (hit && byAccount)
+        if (hit && byAccount) {
+          const per = isSort ? "day" : "hour";
           return json({ error: "too many requests — try again later",
                         reason: hit.scope === "account"
-                          ? `${limitNoun} limit reached for this account (${recipeCeiling} per hour); try again later`
-                          : `${limitNoun} limit reached for this address (${recipeCeiling * RECIPE_WRITE_IP_FACTOR} per hour); try again later`,
+                          ? `${limitNoun} limit reached for this account (${recipeCeiling} per ${per}); try again later`
+                          : `${limitNoun} limit reached for this address (${recipeCeiling * RECIPE_WRITE_IP_FACTOR} per ${per}); try again later`,
                         scope: hit.scope }, 429, cors);
+        }
         if (hit)
           return json({ error: "too many requests — try again later",
                         reason: `${isArchive ? "archive" : isSwaps ? "swap suggestion" : isPhoto ? "photo refresh" : isStoredAny ? "healthier lookup" : "recipe"} limit reached (${recipeCeiling} per hour); try again later` }, 429, cors);
@@ -1854,7 +1874,7 @@ async function handleRequest(req, env, ctx) {
               "Content-Type": "application/json",
               ...(writeToken ? { "X-User-Token": writeToken } : {}),
               // The upload route reads the account from this header alone (its contract section 1), set from the verified sub, never from the caller.
-              ...((isUpload || isPurge || isDish) && accountId ? { "X-Account-Id": accountId } : {}),
+              ...((isUpload || isPurge || isSort || isDish) && accountId ? { "X-Account-Id": accountId } : {}),
               // A test run's rating (fresh-assistant-api#373, fresh_app#1439): "x-corpus-skip: 1" on /api/recipe/rate makes the API store nothing for this
               // one request (corpus row, verdicts, pins, swaps, picture); the rating it answers is unchanged. Forwarded on that route only and only as "1".
               // A caller can only keep its own request out of the store, never touch another row, so any signed-in caller may send it.
@@ -1868,6 +1888,7 @@ async function handleRequest(req, env, ctx) {
               : isWrite ? RECIPE_WRITE_UPSTREAM_TIMEOUT_MS
               : isUpload ? RECIPE_PHOTO_UPLOAD_UPSTREAM_TIMEOUT_MS
               : isPurge ? RECIPE_PHOTO_PURGE_UPSTREAM_TIMEOUT_MS
+              : isSort ? PHOTO_SORT_UPSTREAM_TIMEOUT_MS
               : isIdeas || isIdeaImage || isSteps ? PLAN_UPSTREAM_TIMEOUT_MS
               : isAllergy ? ALLERGY_CHECK_UPSTREAM_TIMEOUT_MS
               : isStoredAny ? SWAPS_STORED_UPSTREAM_TIMEOUT_MS

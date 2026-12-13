@@ -5,7 +5,7 @@ import worker, {
   RECIPE_SWAPS_PER_HOUR, RECIPE_SWAPS_PER_HOUR_DEV, RECIPE_SWAPS_UPSTREAM_TIMEOUT_MS,
   RECIPE_PHOTO_PER_HOUR, RECIPE_PHOTO_PER_HOUR_DEV,
   RECIPE_WRITE_PER_HOUR, RECIPE_WRITE_PER_HOUR_DEV, RECIPE_WRITE_IP_FACTOR, RECIPE_WRITE_UPSTREAM_TIMEOUT_MS,
-  RECIPE_PHOTO_UPLOAD_PER_HOUR, RECIPE_PHOTO_UPLOAD_PER_HOUR_DEV, RECIPE_PHOTO_UPLOAD_BODY_BYTES, RECIPE_PHOTO_UPLOAD_UPSTREAM_TIMEOUT_MS,
+  RECIPE_PHOTO_UPLOAD_PER_HOUR, RECIPE_PHOTO_UPLOAD_PER_HOUR_DEV, PHOTO_SORT_PER_ACCOUNT_DAY, PHOTO_SORT_BODY_BYTES, PHOTO_SORT_API_BODY_MAX, PHOTO_SORT_UPSTREAM_TIMEOUT_MS, RECIPE_PHOTO_UPLOAD_BODY_BYTES, RECIPE_PHOTO_UPLOAD_UPSTREAM_TIMEOUT_MS,
   RECIPE_PHOTO_PURGE_PER_HOUR, RECIPE_PHOTO_PURGE_PER_HOUR_DEV, RECIPE_PHOTO_PURGE_BODY_BYTES, RECIPE_PHOTO_PURGE_UPSTREAM_TIMEOUT_MS,
   withAccountId, insertAccountId, RECIPE_EXTRACT_BODY_BYTES,
 } from "../src/index.js";
@@ -109,11 +109,11 @@ function forwardedBytes(call) {
 const forwardedJson = call => JSON.parse(new TextDecoder().decode(forwardedBytes(call)));
 
 const ROUTES = ["/api/recipe/extract", "/api/recipe/transcribe", "/api/recipe/transcribe-video", "/api/recipe/rate",
-                "/api/recipe/image", "/api/recipe/archive-video", "/api/recipe/suggest-swaps", "/api/recipe/photo", "/api/recipe/write", "/api/recipe/photo/upload"];
+                "/api/recipe/image", "/api/recipe/archive-video", "/api/recipe/suggest-swaps", "/api/recipe/photo", "/api/recipe/write", "/api/recipe/photo/upload", "/api/photos/sort"];
 // The routes that take the insertion path (insertAccountId), not the full scan: the three that carry media
 // and extract, whose body is a page the phone fetched (up to 4 MB).
 const MEDIA_ROUTES = ["/api/recipe/transcribe", "/api/recipe/transcribe-video", "/api/recipe/archive-video",
-                      "/api/recipe/extract", "/api/recipe/write", "/api/recipe/photo/upload"];
+                      "/api/recipe/extract", "/api/recipe/write", "/api/recipe/photo/upload", "/api/photos/sort"];
 
 describe("/api/recipe/* proxy", () => {
   describe("authentication", () => {
@@ -2576,6 +2576,113 @@ describe("/api/recipe/* proxy", () => {
         const env2 = baseEnv();
         await seed(env2.DB, "/recipe/rate", RECIPE_PER_HOUR);
         expect((await worker.fetch(post(UP, REQ, await auth()), env2)).status).toBe(200);
+      });
+    });
+  });
+
+  // ── /api/photos/sort (fresh-assistant-api docs/api/photo_sort_contract.md, lib/photo_sort.js) ───
+  describe("/api/photos/sort", () => {
+    const SORT = "/api/photos/sort";
+    const auth = async () => ({ Authorization: `Bearer ${await validToken()}` });
+    const rows = db => db.sqlite.prepare("SELECT path, status FROM engine_log ORDER BY id").all();
+    const REQ = JSON.stringify({ photos: [{ id: "a", data: "QUJD", taken_at: "2026-12-12T12:00:00Z" }] });
+    function sortBody(n) {
+      const head = '{"photos":[{"data":"';
+      const tail = '"}]}';
+      return new TextEncoder().encode(head + "A".repeat(n - head.length - tail.length) + tail);
+    }
+
+    it("forwards to /api/photos/sort with the service bearer, the verified token and X-Account-Id = the verified sub, logging its fixed label", async () => {
+      const t = await validToken();
+      const env = baseEnv();
+      const res = await worker.fetch(post(SORT, REQ, { Authorization: `Bearer ${t}`, "X-Account-Id": "user_2victim", "X-User-Token": "forged.client.value" }), env);
+      expect(res.status).toBe(200);
+      expect(upstreamCalls[0].url).toBe(ASK_UPSTREAM + SORT);
+      const h = upstreamCalls[0].init.headers;
+      expect(h.get("Authorization")).toBe(`Bearer ${ASK_TOKEN}`);
+      expect(h.get("X-Account-Id")).toBe("user_test_recipe");
+      expect(h.get("X-User-Token")).toBe(t);
+      expect(forwardedJson(upstreamCalls[0]).account_id).toBe("user_test_recipe");
+      expect(forwardedJson(upstreamCalls[0]).photos[0].id).toBe("a");
+      expect(rows(env.DB)).toEqual([{ path: "/photos/sort", status: 200 }]);
+    });
+
+    it("401s an unsigned request exactly as /api/recipe/photo/upload does, sending nothing upstream", async () => {
+      const a = await worker.fetch(post(SORT, REQ), baseEnv());
+      const b = await worker.fetch(post("/api/recipe/photo/upload", REQ), baseEnv());
+      expect(a.status).toBe(401);
+      expect(await a.json()).toEqual(await b.json());
+      expect(upstreamCalls.length).toBe(0);
+    });
+
+    it("passes the upstream's status and body through, including its refusals", async () => {
+      for (const [status, body] of [[200, { photos: [] }], [415, { code: "unsupported_media_type" }], [429, { code: "daily_limit" }], [404, { error: "not found" }]]) {
+        upstreamStatus = status; upstreamBody = JSON.stringify(body);
+        const res = await worker.fetch(post(SORT, REQ, await auth()), baseEnv());
+        expect(res.status).toBe(status);
+        expect(await res.json()).toEqual(body);
+      }
+    });
+
+    it("takes a 45 s upstream timeout", async () => {
+      const spy = vi.spyOn(AbortSignal, "timeout");
+      try {
+        await worker.fetch(post(SORT, REQ, await auth()), baseEnv());
+        expect(spy).toHaveBeenLastCalledWith(PHOTO_SORT_UPSTREAM_TIMEOUT_MS);
+      } finally { spy.mockRestore(); }
+    });
+
+    it("body cap leaves room under the API's PHOTO_SORT_BODY_MAX (8,008,232) for the inserted account: a body at the cap is forwarded under the API's cap; one more is refused with 413 before claiming a slot", async () => {
+      expect(PHOTO_SORT_API_BODY_MAX).toBe(8_008_232);
+      expect(PHOTO_SORT_BODY_BYTES).toBe(8_008_232 - 512);
+      const headers = await auth();
+      upstreamCalls.length = 0;
+      expect((await worker.fetch(post(SORT, sortBody(PHOTO_SORT_BODY_BYTES), headers), baseEnv())).status).toBe(200);
+      const sent = upstreamCalls[upstreamCalls.length - 1];
+      const b = sent?.bytes ?? sent?.init?.body;
+      const sentBytes = b == null ? NaN : typeof b === "string" ? new TextEncoder().encode(b).length : b.byteLength ?? b.length;
+      expect(sentBytes).toBeGreaterThan(PHOTO_SORT_BODY_BYTES);
+      expect(sentBytes).toBeLessThanOrEqual(PHOTO_SORT_API_BODY_MAX);
+      upstreamCalls.length = 0;
+      const env = baseEnv();
+      const over = await worker.fetch(post(SORT, sortBody(PHOTO_SORT_BODY_BYTES + 1), headers), env);
+      expect(over.status).toBe(413);
+      expect(await over.json()).toEqual({ error: "request body too large", reason: "too many photos; send fewer" });
+      expect(upstreamCalls.length).toBe(0);
+      expect(env.DB.sqlite.prepare("SELECT COUNT(*) AS n FROM engine_log").get().n).toBe(0);
+    }, 30000);
+
+    describe("its own ceiling", () => {
+      it("is 10 scans a day per account", () => {
+        expect(PHOTO_SORT_PER_ACCOUNT_DAY).toBe(10);
+      });
+
+      it("admits 10 scans, then 429s the 11th for the account without calling upstream", async () => {
+        const env = baseEnv();
+        const headers = await auth();
+        for (let i = 0; i < PHOTO_SORT_PER_ACCOUNT_DAY; i++) expect((await worker.fetch(post(SORT, REQ, headers), env)).status).toBe(200);
+        upstreamCalls.length = 0;
+        const res = await worker.fetch(post(SORT, REQ, headers), env);
+        expect(res.status).toBe(429);
+        const b = await res.json();
+        expect(b.scope).toBe("account");
+        expect(b.reason).toBe("photo scan limit reached for this account (10 per day); try again later");
+        expect(upstreamCalls.length).toBe(0);
+      });
+
+      it("counts in a day bucket (the hour bucket of UTC midnight), so the count survives the hour turning over", async () => {
+        const env = baseEnv();
+        const headers = await auth();
+        for (let i = 0; i < PHOTO_SORT_PER_ACCOUNT_DAY; i++) await worker.fetch(post(SORT, REQ, headers), env);
+        const accountRows = env.DB.sqlite.prepare("SELECT bucket, n FROM ceiling_count WHERE key LIKE 'a:%:/photos/sort'").all();
+        expect(accountRows).toEqual([{ bucket: Math.floor(Date.now() / 86_400_000) * 24, n: PHOTO_SORT_PER_ACCOUNT_DAY }]);
+      });
+
+      it("does not count against imports, and a full import budget leaves scans open", async () => {
+        const env = baseEnv();
+        const headers = await auth();
+        for (let i = 0; i < PHOTO_SORT_PER_ACCOUNT_DAY; i++) await worker.fetch(post(SORT, REQ, headers), env);
+        expect((await worker.fetch(post("/api/recipe/rate", '{"servings":1,"lines":[]}', headers), env)).status).toBe(200);
       });
     });
   });
