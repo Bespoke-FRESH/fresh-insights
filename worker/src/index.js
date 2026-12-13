@@ -153,7 +153,11 @@ export const RECIPE_PHOTO_UPLOAD_UPSTREAM_TIMEOUT_MS = 40000;
 // 10 scans per verified account per UTC day, the API's PHOTO_SORT_PER_ACCOUNT_DAY (lib/photo_sort.js:15), with the address backstop at 5x. Body cap: the API's PHOTO_SORT_BODY_MAX
 // (lib/photo_sort.js:13) = 30 * ceil(200000 / 3) * 4 + 8192 = 8,008,232 bytes (30 thumbnails of 200 KB decoded as base64, plus 8 KB of JSON).
 export const PHOTO_SORT_PER_ACCOUNT_DAY = 10;
-export const PHOTO_SORT_BODY_BYTES = 30 * Math.ceil(200_000 / 3) * 4 + 8192;
+export const PHOTO_SORT_API_BODY_MAX = 30 * Math.ceil(200_000 / 3) * 4 + 8192;
+// The Worker accepts 512 bytes less than the API's cap: insertAccountId adds the verified account to the body before it is forwarded
+// (a Clerk id plus its JSON key is under 100 bytes), so a body at the Worker's cap still reaches the API under its own cap (Codex on #116).
+export const PHOTO_SORT_ACCOUNT_ROOM = 512;
+export const PHOTO_SORT_BODY_BYTES = PHOTO_SORT_API_BODY_MAX - PHOTO_SORT_ACCOUNT_ROOM;
 export const PHOTO_SORT_UPSTREAM_TIMEOUT_MS = 45000; // the API's own model timeout is 40 s (PHOTO_SORT_TIMEOUT_MS)
 // /api/recipe/photo/purge-account (fresh-assistant-api /recipe/photo/purge-account): deletes every photo a person's account has stored, one R2 object at a time. Handled as upload
 // is (signed in only; the signature check is required because the route deletes data and the API does not verify the token; X-Account-Id, X-User-Token and ASK_TOKEN upstream),

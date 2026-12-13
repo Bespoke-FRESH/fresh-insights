@@ -5,7 +5,7 @@ import worker, {
   RECIPE_SWAPS_PER_HOUR, RECIPE_SWAPS_PER_HOUR_DEV, RECIPE_SWAPS_UPSTREAM_TIMEOUT_MS,
   RECIPE_PHOTO_PER_HOUR, RECIPE_PHOTO_PER_HOUR_DEV,
   RECIPE_WRITE_PER_HOUR, RECIPE_WRITE_PER_HOUR_DEV, RECIPE_WRITE_IP_FACTOR, RECIPE_WRITE_UPSTREAM_TIMEOUT_MS,
-  RECIPE_PHOTO_UPLOAD_PER_HOUR, RECIPE_PHOTO_UPLOAD_PER_HOUR_DEV, PHOTO_SORT_PER_ACCOUNT_DAY, PHOTO_SORT_BODY_BYTES, PHOTO_SORT_UPSTREAM_TIMEOUT_MS, RECIPE_PHOTO_UPLOAD_BODY_BYTES, RECIPE_PHOTO_UPLOAD_UPSTREAM_TIMEOUT_MS,
+  RECIPE_PHOTO_UPLOAD_PER_HOUR, RECIPE_PHOTO_UPLOAD_PER_HOUR_DEV, PHOTO_SORT_PER_ACCOUNT_DAY, PHOTO_SORT_BODY_BYTES, PHOTO_SORT_API_BODY_MAX, PHOTO_SORT_UPSTREAM_TIMEOUT_MS, RECIPE_PHOTO_UPLOAD_BODY_BYTES, RECIPE_PHOTO_UPLOAD_UPSTREAM_TIMEOUT_MS,
   RECIPE_PHOTO_PURGE_PER_HOUR, RECIPE_PHOTO_PURGE_PER_HOUR_DEV, RECIPE_PHOTO_PURGE_BODY_BYTES, RECIPE_PHOTO_PURGE_UPSTREAM_TIMEOUT_MS,
   withAccountId, insertAccountId, RECIPE_EXTRACT_BODY_BYTES,
 } from "../src/index.js";
@@ -2632,10 +2632,17 @@ describe("/api/recipe/* proxy", () => {
       } finally { spy.mockRestore(); }
     });
 
-    it("body cap is the API's PHOTO_SORT_BODY_MAX (8,008,232): accepts exactly the cap, refuses one more with 413 before claiming a slot", async () => {
-      expect(PHOTO_SORT_BODY_BYTES).toBe(8_008_232);
+    it("body cap leaves room under the API's PHOTO_SORT_BODY_MAX (8,008,232) for the inserted account: a body at the cap is forwarded under the API's cap; one more is refused with 413 before claiming a slot", async () => {
+      expect(PHOTO_SORT_API_BODY_MAX).toBe(8_008_232);
+      expect(PHOTO_SORT_BODY_BYTES).toBe(8_008_232 - 512);
       const headers = await auth();
+      upstreamCalls.length = 0;
       expect((await worker.fetch(post(SORT, sortBody(PHOTO_SORT_BODY_BYTES), headers), baseEnv())).status).toBe(200);
+      const sent = upstreamCalls[upstreamCalls.length - 1];
+      const b = sent?.bytes ?? sent?.init?.body;
+      const sentBytes = b == null ? NaN : typeof b === "string" ? new TextEncoder().encode(b).length : b.byteLength ?? b.length;
+      expect(sentBytes).toBeGreaterThan(PHOTO_SORT_BODY_BYTES);
+      expect(sentBytes).toBeLessThanOrEqual(PHOTO_SORT_API_BODY_MAX);
       upstreamCalls.length = 0;
       const env = baseEnv();
       const over = await worker.fetch(post(SORT, sortBody(PHOTO_SORT_BODY_BYTES + 1), headers), env);
