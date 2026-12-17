@@ -213,6 +213,15 @@ export const SWAPS_STORED_PER_HOUR_DEV = 1500;
 // holds 20 of the larger ones; a bigger body is this hop's 413 before a slot is claimed.
 export const SWAPS_STORED_BODY_BYTES = 200_000;
 export const SWAPS_STORED_BATCH_BODY_BYTES = 1_000_000;
+// /api/recipe/seen-in-video (fresh-assistant-api docs/api/seen_in_video_contract.md): foods plainly visible in a kept recipe video that the lines do not list,
+// as suggestions the person confirms. One small model call per video and line set (about $0.0013, answered from the store on a repeat), so it has a ceiling of
+// its OWN over its own label, counted per verified account with the address backstop and left out of the import count: 60 an hour, 200 for a listed tester
+// (same tester list as RECIPE_PER_HOUR_DEV). The body is a link, a title and up to 100 lines of 300 characters (about 32 KB) plus the amounts the app adds
+// (servings, steps, calories per serving), so 64 KB. The upstream's own run is about 45 s ("pending" and "busy" are answers, not waits), so this hop cuts at 50 s.
+export const SEEN_IN_VIDEO_PER_HOUR = 60;
+export const SEEN_IN_VIDEO_PER_HOUR_DEV = 200;
+export const SEEN_IN_VIDEO_BODY_BYTES = 64_000;
+export const SEEN_IN_VIDEO_UPSTREAM_TIMEOUT_MS = 50000;
 // Cheap lookups: 15 s, as the allergy check and ledger view. A slow answer is the app's "no mark", never a wait.
 export const SWAPS_STORED_UPSTREAM_TIMEOUT_MS = 15000;
 // The community feed and one entry of it (fresh-assistant-api GET /api/recipes/common and GET /api/recipes/common/{id}, docs/api/recipe_common_contract.md
@@ -286,6 +295,7 @@ const RECIPE_ROUTES = {
   "/api/recipe/steps": "/recipe/steps",
   "/api/recipe/allergy-check": "/recipe/allergy-check",
   "/api/recipe/ledger-view": "/recipe/ledger-view",
+  "/api/recipe/seen-in-video": "/recipe/seen-in-video",
   "/api/recipe/dish": "/recipe/dish",
   "/api/recipe/dish/summary": "/recipe/dish/summary",
   "/api/recipe/suggest-swaps/stored": "/recipe/suggest-swaps/stored",
@@ -1681,11 +1691,12 @@ async function handleRequest(req, env, ctx) {
         // /api/recipe/dish/summary (dish contract 1.4, fresh_app#1447): the batch read of up to 50 recipes' version counts and Meta-Rating ranges, stored rows
         // only and no model call upstream; forwarded exactly as /api/recipe/dish, with its own ceiling over its own label at the same figures.
         const isDish = path === "/api/recipe/dish" || path === "/api/recipe/dish/summary";
+        const isSeen = path === "/api/recipe/seen-in-video";
         const isStored = path === "/api/recipe/suggest-swaps/stored";
         const isStoredBatch = path === "/api/recipe/suggest-swaps/stored/batch";
         const isStoredAny = isStored || isStoredBatch;
         // counted per verified ACCOUNT, each over its own label (see the constants above)
-        const byAccount = isWrite || isIdeas || isIdeaImage || isAllergy || isSteps || isUpload || isPurge || isSort || isLedger || isDish;
+        const byAccount = isWrite || isIdeas || isIdeaImage || isAllergy || isSteps || isUpload || isPurge || isSort || isLedger || isDish || isSeen;
         // the routes that read the person's own saved rows with their token (D-2026-10-29-1): write, the ideas list and the allergy check
         const carriesToken = isWrite || isIdeas || isAllergy || isUpload || isPurge || isSort || isDish;
         const hasMedia = isTranscribe || isVideo || isArchive || isWrite || isUpload || isSort;
@@ -1700,6 +1711,7 @@ async function handleRequest(req, env, ctx) {
                       : isPurge ? RECIPE_PHOTO_PURGE_BODY_BYTES
                       : isSort ? PHOTO_SORT_BODY_BYTES
                       : isLedger ? LEDGER_VIEW_BODY_BYTES
+                      : isSeen ? SEEN_IN_VIDEO_BODY_BYTES
                       : isStoredBatch ? SWAPS_STORED_BATCH_BODY_BYTES
                       : isStored ? SWAPS_STORED_BODY_BYTES
                       : isExtract ? RECIPE_EXTRACT_BODY_BYTES : RECIPE_SMALL_BODY_BYTES;
@@ -1710,6 +1722,7 @@ async function handleRequest(req, env, ctx) {
                                             : isSort ? "too many photos; send fewer"
                                             : isExtract ? "page too large to import; paste the recipe text instead"
                             : isLedger ? "recipe too large to read; try again with fewer lines"
+                            : isSeen ? "recipe too large to check; try again with fewer lines"
                             : isStoredAny ? "too many recipes to check at once"
                                             : "request too large" }, 413, cors);
         const contentLength = req.headers.get("Content-Length");
@@ -1754,6 +1767,7 @@ async function handleRequest(req, env, ctx) {
                             : isAllergy ? (isDev ? ALLERGY_CHECK_PER_HOUR_DEV : ALLERGY_CHECK_PER_HOUR)
                             : isLedger ? (isDev ? LEDGER_VIEW_PER_HOUR_DEV : LEDGER_VIEW_PER_HOUR)
                             : isDish ? (isDev ? RECIPE_DISH_PER_HOUR_DEV : RECIPE_DISH_PER_HOUR)
+                            : isSeen ? (isDev ? SEEN_IN_VIDEO_PER_HOUR_DEV : SEEN_IN_VIDEO_PER_HOUR)
                             : isStoredAny ? (isDev ? SWAPS_STORED_PER_HOUR_DEV : SWAPS_STORED_PER_HOUR)
                             : (isDev ? RECIPE_PER_HOUR_DEV : RECIPE_PER_HOUR);
         const hash = await ipHash(req);
@@ -1764,7 +1778,7 @@ async function handleRequest(req, env, ctx) {
         // on one household wifi or a carrier NAT share an address. The other recipe routes keep the
         // per-address key Josh ruled on (2026-09-30), so that is not moved here. acct_hash rotates
         // daily, as on the engine and food ceilings, so the account's count restarts at UTC midnight.
-        const limitNoun = isWrite ? "recipe writing" : isUpload ? "photo upload" : isPurge ? "photo purge" : isSort ? "photo scan" : isIdeas ? "idea list" : isLedger ? "recipe ledger" : isDish ? "recipe details" : isIdeaImage ? "idea picture" : isSteps ? "recipe steps" : "allergy check";
+        const limitNoun = isWrite ? "recipe writing" : isUpload ? "photo upload" : isPurge ? "photo purge" : isSort ? "photo scan" : isIdeas ? "idea list" : isLedger ? "recipe ledger" : isSeen ? "video check" : isDish ? "recipe details" : isIdeaImage ? "idea picture" : isSteps ? "recipe steps" : "allergy check";
         // The claim is one statement over ceiling_count (claimCeiling): it reads the caller's counter
         // rows by key and adds one only when every key is under its figure, so requests in flight
         // together cannot all pass one count. archive-video, suggest-swaps, photo, the stored reads
@@ -1893,6 +1907,7 @@ async function handleRequest(req, env, ctx) {
               : isAllergy ? ALLERGY_CHECK_UPSTREAM_TIMEOUT_MS
               : isStoredAny ? SWAPS_STORED_UPSTREAM_TIMEOUT_MS
               : isLedger ? LEDGER_VIEW_UPSTREAM_TIMEOUT_MS
+              : isSeen ? SEEN_IN_VIDEO_UPSTREAM_TIMEOUT_MS
               : isDish ? RECIPE_DISH_UPSTREAM_TIMEOUT_MS : RECIPE_UPSTREAM_TIMEOUT_MS),
           });
         } catch {
