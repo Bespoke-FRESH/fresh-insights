@@ -222,6 +222,14 @@ export const SEEN_IN_VIDEO_PER_HOUR = 60;
 export const SEEN_IN_VIDEO_PER_HOUR_DEV = 200;
 export const SEEN_IN_VIDEO_BODY_BYTES = 64_000;
 export const SEEN_IN_VIDEO_UPSTREAM_TIMEOUT_MS = 50000;
+// /api/recipe/report (fresh-assistant-api docs/api, PR #521; fresh_app D-2026-12-18-2): "Report a problem with this recipe". One insert upstream, no model call.
+// Its own ceiling over its own label, per verified account with the address backstop: 20 an hour, 100 for a listed tester (the upstream also holds 20 a day per
+// caller). The body is a recipe id, a reason and a note of at most 400 characters, so 4 KB. A cheap insert: 15 s. x-app-version is passed on, checked here.
+export const RECIPE_REPORT_PER_HOUR = 20;
+export const RECIPE_REPORT_PER_HOUR_DEV = 100;
+export const RECIPE_REPORT_BODY_BYTES = 4_000;
+export const RECIPE_REPORT_UPSTREAM_TIMEOUT_MS = 15000;
+const APP_VERSION = /^[0-9A-Za-z.+-]{1,32}$/;
 // Cheap lookups: 15 s, as the allergy check and ledger view. A slow answer is the app's "no mark", never a wait.
 export const SWAPS_STORED_UPSTREAM_TIMEOUT_MS = 15000;
 // The community feed and one entry of it (fresh-assistant-api GET /api/recipes/common and GET /api/recipes/common/{id}, docs/api/recipe_common_contract.md
@@ -296,6 +304,7 @@ const RECIPE_ROUTES = {
   "/api/recipe/allergy-check": "/recipe/allergy-check",
   "/api/recipe/ledger-view": "/recipe/ledger-view",
   "/api/recipe/seen-in-video": "/recipe/seen-in-video",
+  "/api/recipe/report": "/recipe/report",
   "/api/recipe/dish": "/recipe/dish",
   "/api/recipe/dish/summary": "/recipe/dish/summary",
   "/api/recipe/suggest-swaps/stored": "/recipe/suggest-swaps/stored",
@@ -810,7 +819,7 @@ function corsHeaders(req, env) {
     // the boundary on those routes, and every other route ignores the header. If-None-Match is
     // listed so the web build can revalidate a scoring record (/api/record/*) itself; the food
     // and record routes forward it upstream only after a shape check.
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, If-None-Match, x-corpus-skip",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, If-None-Match, x-corpus-skip, x-app-version",
     "Vary": "Origin",
   };
 }
@@ -1692,11 +1701,12 @@ async function handleRequest(req, env, ctx) {
         // only and no model call upstream; forwarded exactly as /api/recipe/dish, with its own ceiling over its own label at the same figures.
         const isDish = path === "/api/recipe/dish" || path === "/api/recipe/dish/summary";
         const isSeen = path === "/api/recipe/seen-in-video";
+        const isReport = path === "/api/recipe/report";
         const isStored = path === "/api/recipe/suggest-swaps/stored";
         const isStoredBatch = path === "/api/recipe/suggest-swaps/stored/batch";
         const isStoredAny = isStored || isStoredBatch;
         // counted per verified ACCOUNT, each over its own label (see the constants above)
-        const byAccount = isWrite || isIdeas || isIdeaImage || isAllergy || isSteps || isUpload || isPurge || isSort || isLedger || isDish || isSeen;
+        const byAccount = isWrite || isIdeas || isIdeaImage || isAllergy || isSteps || isUpload || isPurge || isSort || isLedger || isDish || isSeen || isReport;
         // the routes that read the person's own saved rows with their token (D-2026-10-29-1): write, the ideas list and the allergy check
         const carriesToken = isWrite || isIdeas || isAllergy || isUpload || isPurge || isSort || isDish;
         const hasMedia = isTranscribe || isVideo || isArchive || isWrite || isUpload || isSort;
@@ -1712,6 +1722,7 @@ async function handleRequest(req, env, ctx) {
                       : isSort ? PHOTO_SORT_BODY_BYTES
                       : isLedger ? LEDGER_VIEW_BODY_BYTES
                       : isSeen ? SEEN_IN_VIDEO_BODY_BYTES
+                      : isReport ? RECIPE_REPORT_BODY_BYTES
                       : isStoredBatch ? SWAPS_STORED_BATCH_BODY_BYTES
                       : isStored ? SWAPS_STORED_BODY_BYTES
                       : isExtract ? RECIPE_EXTRACT_BODY_BYTES : RECIPE_SMALL_BODY_BYTES;
@@ -1723,6 +1734,7 @@ async function handleRequest(req, env, ctx) {
                                             : isExtract ? "page too large to import; paste the recipe text instead"
                             : isLedger ? "recipe too large to read; try again with fewer lines"
                             : isSeen ? "recipe too large to check; try again with fewer lines"
+                            : isReport ? "report too long; shorten the note"
                             : isStoredAny ? "too many recipes to check at once"
                                             : "request too large" }, 413, cors);
         const contentLength = req.headers.get("Content-Length");
@@ -1768,6 +1780,7 @@ async function handleRequest(req, env, ctx) {
                             : isLedger ? (isDev ? LEDGER_VIEW_PER_HOUR_DEV : LEDGER_VIEW_PER_HOUR)
                             : isDish ? (isDev ? RECIPE_DISH_PER_HOUR_DEV : RECIPE_DISH_PER_HOUR)
                             : isSeen ? (isDev ? SEEN_IN_VIDEO_PER_HOUR_DEV : SEEN_IN_VIDEO_PER_HOUR)
+                            : isReport ? (isDev ? RECIPE_REPORT_PER_HOUR_DEV : RECIPE_REPORT_PER_HOUR)
                             : isStoredAny ? (isDev ? SWAPS_STORED_PER_HOUR_DEV : SWAPS_STORED_PER_HOUR)
                             : (isDev ? RECIPE_PER_HOUR_DEV : RECIPE_PER_HOUR);
         const hash = await ipHash(req);
@@ -1778,7 +1791,7 @@ async function handleRequest(req, env, ctx) {
         // on one household wifi or a carrier NAT share an address. The other recipe routes keep the
         // per-address key Josh ruled on (2026-09-30), so that is not moved here. acct_hash rotates
         // daily, as on the engine and food ceilings, so the account's count restarts at UTC midnight.
-        const limitNoun = isWrite ? "recipe writing" : isUpload ? "photo upload" : isPurge ? "photo purge" : isSort ? "photo scan" : isIdeas ? "idea list" : isLedger ? "recipe ledger" : isSeen ? "video check" : isDish ? "recipe details" : isIdeaImage ? "idea picture" : isSteps ? "recipe steps" : "allergy check";
+        const limitNoun = isWrite ? "recipe writing" : isUpload ? "photo upload" : isPurge ? "photo purge" : isSort ? "photo scan" : isIdeas ? "idea list" : isLedger ? "recipe ledger" : isSeen ? "video check" : isReport ? "recipe report" : isDish ? "recipe details" : isIdeaImage ? "idea picture" : isSteps ? "recipe steps" : "allergy check";
         // The claim is one statement over ceiling_count (claimCeiling): it reads the caller's counter
         // rows by key and adds one only when every key is under its figure, so requests in flight
         // together cannot all pass one count. archive-video, suggest-swaps, photo, the stored reads
@@ -1888,11 +1901,13 @@ async function handleRequest(req, env, ctx) {
               "Content-Type": "application/json",
               ...(writeToken ? { "X-User-Token": writeToken } : {}),
               // The upload route reads the account from this header alone (its contract section 1), set from the verified sub, never from the caller.
-              ...((isUpload || isPurge || isSort || isDish) && accountId ? { "X-Account-Id": accountId } : {}),
+              ...((isUpload || isPurge || isSort || isDish || isReport) && accountId ? { "X-Account-Id": accountId } : {}),
               // A test run's rating (fresh-assistant-api#373, fresh_app#1439): "x-corpus-skip: 1" on /api/recipe/rate makes the API store nothing for this
               // one request (corpus row, verdicts, pins, swaps, picture); the rating it answers is unchanged. Forwarded on that route only and only as "1".
               // A caller can only keep its own request out of the store, never touch another row, so any signed-in caller may send it.
               ...(path === "/api/recipe/rate" && req.headers.get("x-corpus-skip") === "1" ? { "x-corpus-skip": "1" } : {}),
+              // The report route records which app build sent it: passed on only there, and only a short version string.
+              ...(isReport && APP_VERSION.test(req.headers.get("x-app-version") ?? "") ? { "x-app-version": req.headers.get("x-app-version") } : {}),
             }),
             ...(carriesToken ? { redirect: "manual" } : {}),
             body,
@@ -1908,6 +1923,7 @@ async function handleRequest(req, env, ctx) {
               : isStoredAny ? SWAPS_STORED_UPSTREAM_TIMEOUT_MS
               : isLedger ? LEDGER_VIEW_UPSTREAM_TIMEOUT_MS
               : isSeen ? SEEN_IN_VIDEO_UPSTREAM_TIMEOUT_MS
+              : isReport ? RECIPE_REPORT_UPSTREAM_TIMEOUT_MS
               : isDish ? RECIPE_DISH_UPSTREAM_TIMEOUT_MS : RECIPE_UPSTREAM_TIMEOUT_MS),
           });
         } catch {
